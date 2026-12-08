@@ -159,8 +159,12 @@ final class AppModel: ObservableObject {
     @Published var shortcut: ShortcutPreset {
         didSet { defaults.set(shortcut.rawValue, forKey: "shortcut"); registerShortcut() }
     }
-    @Published var playSound: Bool {
-        didSet { defaults.set(playSound, forKey: "playSound") }
+    /// System sound played after a clip is saved. Empty means no sound.
+    @Published var saveSound: String {
+        didSet {
+            defaults.set(saveSound, forKey: "saveSound")
+            Self.play(saveSound)
+        }
     }
     @Published var launchAtLogin: Bool {
         didSet { applyLaunchAtLogin() }
@@ -190,8 +194,27 @@ final class AppModel: ObservableObject {
             saveFolder = Self.defaultFolder
         }
         shortcut = ShortcutPreset(rawValue: d.string(forKey: "shortcut") ?? "") ?? .controlShiftC
-        playSound = d.object(forKey: "playSound") as? Bool ?? true
+        if let sound = d.string(forKey: "saveSound") {
+            saveSound = sound.isEmpty || Self.systemSounds.contains(sound) ? sound : "Glass"
+        } else {
+            // Older versions only had an on/off switch.
+            saveSound = (d.object(forKey: "playSound") as? Bool ?? true) ? "Glass" : ""
+        }
         launchAtLogin = SMAppService.mainApp.status == .enabled
+    }
+
+    /// The sounds macOS ships with (Glass, Ping, Pop, …), sorted by name.
+    static let systemSounds: [String] = {
+        let folder = URL(fileURLWithPath: "/System/Library/Sounds")
+        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+        let names = files.map { $0.deletingPathExtension().lastPathComponent }
+        return names.isEmpty ? ["Glass"] : names.sorted()
+    }()
+
+    static func play(_ name: String) {
+        guard !name.isEmpty, let sound = NSSound(named: NSSound.Name(name)) else { return }
+        sound.stop()  // restart it if it's still playing
+        sound.play()
     }
 
     // MARK: Lifecycle
@@ -349,7 +372,7 @@ final class AppModel: ObservableObject {
         switch result {
         case .success(let url):
             message = nil
-            if playSound { NSSound(named: "Glass")?.play() }
+            Self.play(saveSound)
             clipHistory = [url.path] + clipHistory
             reloadClips()
             flashSaved = true

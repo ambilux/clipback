@@ -23,7 +23,8 @@ There is no recording to start or stop and nothing to trim afterwards. The clip 
 - **Nothing gets lost.** Clipback remembers every clip it saved, so changing the save folder
   doesn't hide older clips.
 - **Your settings.** Which display to record, save folder, resolution (720p to full Retina),
-  30 or 60 fps, quality, H.264 or HEVC, clip length, shortcut, launch at login.
+  30 or 60 fps, quality, H.264 or HEVC, clip length, shortcut, the sound played when a
+  clip is saved (or none), launch at login.
 - **Safe shortcuts.** Clipback checks your Mac's own keyboard shortcuts and never takes one
   that macOS uses.
 - **100 % local.** No account, no upload, no network access. Clips go to a folder you pick.
@@ -62,7 +63,7 @@ then let macOS quit and reopen Clipback.
 | **⌃⇧C** | Save the last seconds as a clip (changeable in Settings) |
 | Menu bar icon | Recent clips, pause or resume, Clips window, Settings |
 | **Show All Clips…** | Thumbnail grid with player. Double-click opens a clip in QuickTime Player |
-| **Settings…** | Display, clip length, resolution, fps, quality, format, sound, folder, shortcut |
+| **Settings…** | Display, clip length, resolution, fps, quality, format, sound, folder, shortcut, save sound |
 
 Clips are named like `Clip 2026-01-31 at 18.42.07.mp4` and go to `~/Movies/Clipback`
 by default.

@@ -11,7 +11,7 @@ enum Main {
             UserDefaults.standard.setVolatileDomain(
                 ["saveFolder": AppModel.defaultFolder.path, "clipSeconds": 30, "resolution": "p1080",
                  "fps": 60, "videoQuality": "medium", "codec": "h264", "recordAudio": true,
-                 "shortcut": "controlShiftC", "playSound": true],
+                 "shortcut": "controlShiftC", "saveSound": "Glass"],
                 forName: UserDefaults.argumentDomain
             )
         }
@@ -320,7 +320,11 @@ struct SettingsView: View {
                             .selectionDisabled(taken)
                     }
                 }
-                Toggle("Play a sound when a clip is saved", isOn: $model.playSound)
+                Picker("Sound when saved", selection: $model.saveSound) {
+                    Text("None").tag("")
+                    Divider()
+                    ForEach(AppModel.systemSounds, id: \.self) { Text($0).tag($0) }
+                }
             } header: {
                 Text("Saving")
             } footer: {
