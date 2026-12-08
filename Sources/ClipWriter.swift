@@ -277,6 +277,8 @@ enum ClipWriter {
 
     /// Places one stream's chunks onto a `sampleRate` stereo float timeline,
     /// linearly resampling chunks whose native rate differs from `sampleRate`.
+    /// Contiguous chunks are stitched seamlessly without 1-sample rounding gaps
+    /// so resampling (e.g. 44.1 kHz → 48 kHz) never introduces clicks or crackles.
     private static func renderTrack(
         from chunks: [AudioChunk],
         start: CMTime,
@@ -287,23 +289,51 @@ enum ClipWriter {
         var stats = AudioStats()
         stats.received = chunks.count
         var pcm = [Float](repeating: 0, count: totalFrames * channels)
-        for chunk in chunks {
+        var lastEndFrame: Int?
+
+        for idx in chunks.indices {
+            let chunk = chunks[idx]
             if stats.firstFormat == nil {
                 stats.firstFormat = "\(Int(chunk.sampleRate)) Hz, \(chunk.channels) ch"
             }
             let frameCount = chunk.frameCount
             let srcRate = chunk.sampleRate
-            let sameRate = abs(srcRate - sampleRate) < 1
-            let outCount = sameRate ? frameCount : Int((Double(frameCount) * sampleRate / srcRate).rounded())
-            let offset = Int((CMTimeSubtract(chunk.pts, start).seconds * sampleRate).rounded())
-            if frameCount <= 0 || outCount <= 0 || offset + outCount <= 0 || offset >= totalFrames {
+            guard frameCount > 0, srcRate > 0 else { continue }
+
+            let rawStart = Int((CMTimeSubtract(chunk.pts, start).seconds * sampleRate).rounded())
+            let rawEnd = Int((CMTimeSubtract(chunk.endTime, start).seconds * sampleRate).rounded())
+            let nominalOut = Int((Double(frameCount) * sampleRate / srcRate).rounded())
+
+            // Snap to the previous chunk's end if within ±16 samples (~0.3 ms) so
+            // 44.1 → 48 kHz rounding or tiny CoreAudio timestamp jitter never leaves
+            // a 1-sample zero gap (which causes audible clicks/crackles).
+            let offset: Int
+            if let prevEnd = lastEndFrame, abs(rawStart - prevEnd) <= 16 {
+                offset = prevEnd
+            } else {
+                offset = rawStart
+            }
+            let endFrame = max(offset + 1, rawEnd > offset ? rawEnd : offset + max(1, nominalOut))
+            let outCount = endFrame - offset
+            lastEndFrame = endFrame
+
+            if offset + outCount <= 0 || offset >= totalFrames {
                 stats.outside += 1
                 continue
             }
 
+            // Look ahead to the next chunk's first sample for smooth boundary interpolation
+            // when resampling contiguous audio.
+            let nextChunk: AudioChunk? = (idx + 1 < chunks.count) ? chunks[idx + 1] : nil
+            let nextIsContiguous: Bool = {
+                guard let next = nextChunk, next.frameCount > 0, next.channels == chunk.channels else { return false }
+                let nextStart = Int((CMTimeSubtract(next.pts, start).seconds * sampleRate).rounded())
+                return abs(nextStart - endFrame) <= 16
+            }()
+
             let sourceChannels = chunk.channels
             let samples = chunk.samples
-            if sameRate {
+            if outCount == frameCount {
                 for frame in 0..<frameCount {
                     let target = offset + frame
                     if target < 0 { continue }
@@ -315,19 +345,26 @@ enum ClipWriter {
                     }
                 }
             } else {
-                let ratio = srcRate / sampleRate
+                let ratio = Double(frameCount) / Double(outCount)
                 for outFrame in 0..<outCount {
                     let target = offset + outFrame
                     if target < 0 { continue }
                     if target >= totalFrames { break }
                     let srcPos = Double(outFrame) * ratio
                     let i0 = min(Int(srcPos), frameCount - 1)
-                    let i1 = min(i0 + 1, frameCount - 1)
                     let frac = Float(srcPos - Double(i0))
                     for c in 0..<channels {
                         let sc = min(c, sourceChannels - 1)
-                        let v = samples[i0 * sourceChannels + sc] * (1 - frac)
-                              + samples[i1 * sourceChannels + sc] * frac
+                        let s0 = samples[i0 * sourceChannels + sc]
+                        let s1: Float
+                        if i0 + 1 < frameCount {
+                            s1 = samples[(i0 + 1) * sourceChannels + sc]
+                        } else if nextIsContiguous, let next = nextChunk {
+                            s1 = next.samples[sc]
+                        } else {
+                            s1 = s0
+                        }
+                        let v = s0 * (1 - frac) + s1 * frac
                         pcm[target * channels + c] = v
                         stats.peak = max(stats.peak, abs(v))
                     }
