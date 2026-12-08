@@ -118,40 +118,6 @@ scripts/                icon, banner and screenshot tooling
 docs/                   README images
 ```
 
-## Development
-
-**Test the clip writer** (no screen recording permission needed). It encodes synthetic
-video plus a tone between 1 s and 2 s and writes H.264 and HEVC clips:
-
-```bash
-swiftc -O -swift-version 5 -parse-as-library -target arm64-apple-macos15.0 \
-  Sources/ReplayRecorder.swift Sources/ClipWriter.swift Sources/Log.swift Tests/WriterTest.swift \
-  -o build/WriterTest \
-  && build/WriterTest build
-```
-
-Expected: every clip is exactly 4.0 s. `gap.mp4` and `hevc.mp4` have the tone at 1–2 s
-and silence elsewhere, `mixed.mp4` mixes a 48 kHz tone at 1–2 s with a resampled 44.1 kHz
-mono mic tone at 2–3 s, `miconly.mp4` has only the mic tone at 2–3 s, `silent.mp4` has a
-silent track, and `noaudio.mp4` has no audio track.
-
-**App icon** (drawn from `Sources/Logo.swift`):
-
-```bash
-swiftc -parse-as-library scripts/make-icon.swift Sources/Logo.swift -o build/make-icon \
-  && build/make-icon build/AppIcon.iconset \
-  && iconutil -c icns build/AppIcon.iconset -o Resources/AppIcon.icns
-```
-
-**README images.** Settings are rendered with default values, then all metadata is removed:
-
-```bash
-swiftc -parse-as-library scripts/make-banner.swift -o build/make-banner \
-  && build/make-banner build/AppIcon.iconset/icon_512x512@2x.png docs/banner.png
-build/Clipback.app/Contents/MacOS/Clipback --snapshot-settings docs/settings.png dark demo
-python3 scripts/strip-png-metadata.py docs/*.png
-```
-
 ## Ideas
 
 - Separate audio tracks for Mac sound and microphone
