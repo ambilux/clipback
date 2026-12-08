@@ -1,0 +1,6 @@
+# Build output (app, test binaries, generated icon images)
+build/
+
+# macOS / editor
+.DS_Store
+.claude/settings.local.json
