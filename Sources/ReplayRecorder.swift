@@ -81,25 +81,40 @@ enum ClipError: LocalizedError {
 
 /// Captures a display or a single application (plus system sound and optionally the microphone)
 /// all the time and keeps only the last few seconds in memory: video already encoded by the
-/// hardware encoder, audio as raw PCM. Saving a clip writes that buffer to an .mp4 file.
-final class ReplayRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
+/// hardware encoder, audio copied into lightweight PCM chunks. Saving a clip writes that buffer
+/// to an .mp4 file.
+final class ReplayRecorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
     /// Called on the main queue when capture stops by itself (permission revoked,
     /// user clicked "Stop" in the menu bar indicator, display went away, ...).
     var onUnexpectedStop: ((Error) -> Void)?
 
-    // Everything below is only touched on `queue`.
-    private let queue = DispatchQueue(label: "clipback.capture", qos: .userInteractive)
+    // Separate queues keep video encoding, system audio and microphone capture from blocking each other.
+    // Lock order if ever nested: videoQueue → audioQueue → micQueue.
+    private let videoQueue = DispatchQueue(label: "clipback.video", qos: .userInteractive)
+    private let audioQueue = DispatchQueue(label: "clipback.audio", qos: .userInteractive)
+    private let micQueue = DispatchQueue(label: "clipback.mic", qos: .userInteractive)
+
+    // videoQueue state
     private var stream: SCStream?
     private var encoder: VTCompressionSession?
     private var generation = 0
     private var bufferSeconds: Double = 30
     private var captureAudio = true
     private var captureMicrophone = false
-    private var audioBuffersSinceStart = 0
-    private var micBuffersSinceStart = 0
     private var videoRing: [CMSampleBuffer] = []
-    private var audioRing: [CMSampleBuffer] = []
-    private var micRing: [CMSampleBuffer] = []
+
+    // audioQueue state
+    private weak var activeAudioStream: SCStream?
+    private var audioBufferSeconds: Double = 30
+    private var audioBuffersSinceStart = 0
+    private var audioRing: [AudioChunk] = []
+
+    // micQueue state
+    private var micSession: AVCaptureSession?
+    private var micClock: CMClock?
+    private var micBufferSeconds: Double = 30
+    private var micBuffersSinceStart = 0
+    private var micRing: [AudioChunk] = []
 
     // MARK: Start / stop
 
@@ -155,41 +170,50 @@ final class ReplayRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
         config.sampleRate = 48_000
         config.channelCount = 2
         config.excludesCurrentProcessAudio = true
-        config.captureMicrophone = settings.captureMicrophone
-        if settings.captureMicrophone {
-            config.microphoneCaptureDeviceID = settings.microphoneID
-        }
+        // Microphone is captured separately via AVCaptureSession so ScreenCaptureKit's
+        // buffer pool and video pipeline cannot starve or chop the mic audio.
+        config.captureMicrophone = false
 
         let session = try Self.makeEncoder(
             width: w, height: h, fps: settings.fps,
             codec: settings.codec, bitsPerPixel: settings.bitsPerPixel
         )
         let newStream = SCStream(filter: filter, configuration: config, delegate: self)
-        try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+        try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
         if settings.captureAudio {
-            try newStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
-        }
-        if settings.captureMicrophone {
-            try newStream.addStreamOutput(self, type: .microphone, sampleHandlerQueue: queue)
+            try newStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
         }
 
-        queue.sync {
+        let newMicSession: AVCaptureSession? = settings.captureMicrophone
+            ? startMicrophoneSession(deviceID: settings.microphoneID)
+            : nil
+
+        videoQueue.sync {
             generation += 1
             encoder = session
             bufferSeconds = settings.bufferSeconds
             captureAudio = settings.captureAudio
-            captureMicrophone = settings.captureMicrophone
-            audioBuffersSinceStart = 0
-            micBuffersSinceStart = 0
+            captureMicrophone = newMicSession != nil
             videoRing.removeAll()
-            audioRing.removeAll()
-            micRing.removeAll()
             stream = newStream
+        }
+        audioQueue.sync {
+            activeAudioStream = newStream
+            audioBufferSeconds = settings.bufferSeconds
+            audioBuffersSinceStart = 0
+            audioRing.removeAll()
+        }
+        micQueue.sync {
+            micSession = newMicSession
+            micClock = newMicSession?.synchronizationClock
+            micBufferSeconds = settings.bufferSeconds
+            micBuffersSinceStart = 0
+            micRing.removeAll()
         }
 
         Log.write("start capture \(targetDescription), \(w)x\(h) @\(settings.fps) fps, \(settings.codec.rawValue), " +
                   "buffer \(Int(settings.bufferSeconds)) s, sound \(settings.captureAudio ? "on" : "off"), " +
-                  "mic \(settings.captureMicrophone ? "on" : "off")")
+                  "mic \(newMicSession != nil ? "on" : "off")")
         do {
             try await newStream.startCapture()
         } catch {
@@ -198,23 +222,63 @@ final class ReplayRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    private func startMicrophoneSession(deviceID: String?) -> AVCaptureSession? {
+        let device = deviceID.flatMap { AVCaptureDevice(uniqueID: $0) }
+            ?? AVCaptureDevice.default(for: .audio)
+        guard let device else {
+            Log.write("mic capture skipped: no audio input device found")
+            return nil
+        }
+        let session = AVCaptureSession()
+        do {
+            let input = try AVCaptureDeviceInput(device: device)
+            let output = AVCaptureAudioDataOutput()
+            output.setSampleBufferDelegate(self, queue: micQueue)
+            guard session.canAddInput(input), session.canAddOutput(output) else {
+                Log.write("mic capture skipped: could not configure AVCaptureSession")
+                return nil
+            }
+            session.addInput(input)
+            session.addOutput(output)
+            session.startRunning()
+            return session
+        } catch {
+            Log.write("mic capture failed to start: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
     func stop() async {
-        let current: SCStream? = queue.sync {
+        let currentStream: SCStream? = videoQueue.sync {
             let s = stream
             stream = nil
             return s
         }
-        if let current {
-            try? await current.stopCapture()
+        audioQueue.sync {
+            activeAudioStream = nil
         }
-        queue.sync {
+        let currentMic: AVCaptureSession? = micQueue.sync {
+            let m = micSession
+            micSession = nil
+            micClock = nil
+            return m
+        }
+        currentMic?.stopRunning()
+        if let currentStream {
+            try? await currentStream.stopCapture()
+        }
+        videoQueue.sync {
             generation += 1
             if let encoder {
                 VTCompressionSessionInvalidate(encoder)
             }
             encoder = nil
             videoRing.removeAll()
+        }
+        audioQueue.sync {
             audioRing.removeAll()
+        }
+        micQueue.sync {
             micRing.removeAll()
         }
     }
@@ -244,19 +308,18 @@ final class ReplayRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// Writes the last `seconds` of the buffer to `url`. Completion runs on a background queue.
     func saveClip(seconds: Double, to url: URL, completion: @escaping (Result<URL, Error>) -> Void) {
-        queue.async {
+        videoQueue.async {
             guard self.stream != nil else {
                 completion(.failure(ClipError.notRecording))
                 return
             }
             let video = self.videoRing
-            let audio = self.audioRing
-            let mic = self.micRing
             let includeAudio = self.captureAudio
             let includeMicrophone = self.captureMicrophone
+            let (audio, audioTotal) = self.audioQueue.sync { (self.audioRing, self.audioBuffersSinceStart) }
+            let (mic, micTotal) = self.micQueue.sync { (self.micRing, self.micBuffersSinceStart) }
             Log.write("save requested: \(video.count) frames, \(audio.count) audio buffers " +
-                      "(\(self.audioBuffersSinceStart) since start), \(mic.count) mic buffers " +
-                      "(\(self.micBuffersSinceStart) since start)")
+                      "(\(audioTotal) since start), \(mic.count) mic buffers (\(micTotal) since start)")
             var end = Self.now()
             if let last = video.last?.presentationTimeStamp,
                last > end || abs(CMTimeSubtract(end, last).seconds) > 3600 {
@@ -288,40 +351,54 @@ final class ReplayRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
     // MARK: SCStreamOutput
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard stream === self.stream, sampleBuffer.isValid else { return }
+        guard sampleBuffer.isValid else { return }
         switch type {
         case .screen:
+            guard stream === self.stream else { return }
             encode(sampleBuffer)
         case .audio:
+            guard stream === self.activeAudioStream else { return }
+            guard let chunk = AudioChunk(sampleBuffer: sampleBuffer) else { return }
             audioBuffersSinceStart += 1
-            if audioBuffersSinceStart == 1, let format = sampleBuffer.formatDescription,
-               let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee {
-                Log.write("first audio buffer: \(Int(asbd.mSampleRate)) Hz, \(asbd.mChannelsPerFrame) ch, " +
-                          "\(asbd.mBitsPerChannel) bit, flags \(asbd.mFormatFlags), " +
-                          "\(CMSampleBufferGetNumSamples(sampleBuffer)) frames")
+            if audioBuffersSinceStart == 1 {
+                Log.write("first audio buffer: \(Int(chunk.sampleRate)) Hz, \(chunk.channels) ch, " +
+                          "\(chunk.frameCount) frames")
             }
-            audioRing.append(sampleBuffer)
-            prune()
+            audioRing.append(chunk)
+            let cutoff = CMTimeSubtract(Self.now(), CMTime(seconds: audioBufferSeconds + 4, preferredTimescale: 600))
+            Self.pruneChunks(&audioRing, before: cutoff)
         case .microphone:
-            micBuffersSinceStart += 1
-            if micBuffersSinceStart == 1, let format = sampleBuffer.formatDescription,
-               let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee {
-                Log.write("first mic buffer: \(Int(asbd.mSampleRate)) Hz, \(asbd.mChannelsPerFrame) ch, " +
-                          "\(asbd.mBitsPerChannel) bit, flags \(asbd.mFormatFlags), " +
-                          "\(CMSampleBufferGetNumSamples(sampleBuffer)) frames")
-            }
-            micRing.append(sampleBuffer)
-            prune()
+            break
         @unknown default:
             break
         }
+    }
+
+    // MARK: AVCaptureAudioDataOutputSampleBufferDelegate
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard micSession != nil, sampleBuffer.isValid else { return }
+        var pts = sampleBuffer.presentationTimeStamp
+        if let clock = micClock {
+            pts = CMSyncConvertTime(pts, from: clock, to: CMClockGetHostTimeClock())
+        }
+        guard let chunk = AudioChunk(sampleBuffer: sampleBuffer, pts: pts) else { return }
+        micBuffersSinceStart += 1
+        if micBuffersSinceStart == 1 {
+            let delta = CMTimeSubtract(pts, Self.now()).seconds
+            Log.write(String(format: "first mic buffer: %d Hz, %d ch, %d frames (sync offset %+.2f s)",
+                             Int(chunk.sampleRate), chunk.channels, chunk.frameCount, delta))
+        }
+        micRing.append(chunk)
+        let cutoff = CMTimeSubtract(Self.now(), CMTime(seconds: micBufferSeconds + 4, preferredTimescale: 600))
+        Self.pruneChunks(&micRing, before: cutoff)
     }
 
     // MARK: SCStreamDelegate
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         Log.write("capture stopped: \(error.localizedDescription) (\((error as NSError).code))")
-        queue.async {
+        videoQueue.async {
             guard stream === self.stream else { return }
             self.stream = nil
             DispatchQueue.main.async { self.onUnexpectedStop?(error) }
@@ -350,38 +427,31 @@ final class ReplayRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
             infoFlagsOut: nil
         ) { [weak self] status, _, encoded in
             guard status == noErr, let encoded, let self else { return }
-            self.queue.async {
+            self.videoQueue.async {
                 guard gen == self.generation else { return }
                 self.videoRing.append(encoded)
-                self.prune()
+                self.pruneVideo()
             }
         }
     }
 
-    /// Drops everything older than the buffer length, but always keeps the video
-    /// starting at a keyframe so the oldest part can still be decoded.
-    private func prune() {
-        let cutoff = CMTimeSubtract(Self.now(), CMTime(seconds: bufferSeconds + 2, preferredTimescale: 600))
-
+    /// Drops video frames older than the buffer length (plus 4 s margin so a keyframe
+    /// always exists at or before `start`), always cutting at a keyframe.
+    private func pruneVideo() {
+        let cutoff = CMTimeSubtract(Self.now(), CMTime(seconds: bufferSeconds + 4, preferredTimescale: 600))
         var keepFrom = 0
         for (i, sample) in videoRing.enumerated() {
             if sample.presentationTimeStamp > cutoff { break }
             if Self.isKeyframe(sample) { keepFrom = i }
         }
         if keepFrom > 0 { videoRing.removeFirst(keepFrom) }
-
-        var audioCutoff = cutoff
-        if let firstVideo = videoRing.first?.presentationTimeStamp, firstVideo < audioCutoff {
-            audioCutoff = firstVideo
-        }
-        Self.pruneAudio(&audioRing, before: audioCutoff)
-        Self.pruneAudio(&micRing, before: audioCutoff)
     }
 
-    private static func pruneAudio(_ ring: inout [CMSampleBuffer], before cutoff: CMTime) {
+    private static func pruneChunks(_ ring: inout [AudioChunk], before cutoff: CMTime) {
+        guard let first = ring.first, first.endTime < cutoff else { return }
         var drop = 0
-        for sample in ring {
-            if CMTimeAdd(sample.presentationTimeStamp, sample.duration) >= cutoff { break }
+        for chunk in ring {
+            if chunk.endTime >= cutoff { break }
             drop += 1
         }
         if drop > 0 { ring.removeFirst(drop) }

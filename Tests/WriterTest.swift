@@ -19,18 +19,22 @@ struct WriterTest {
         let end = CMTimeAdd(t0, CMTime(value: CMTimeValue(seconds), timescale: 1))
         let video = try makeVideo(start: t0)
 
-        var audio: [CMSampleBuffer] = []
+        var audio: [AudioChunk] = []
         var frame = 48_000
         while frame < 96_000 {
-            audio.append(makeTone(start: t0, firstFrame: frame, frames: 1024, sampleRate: 48_000, channels: 2, frequency: 440))
+            if let chunk = AudioChunk(sampleBuffer: makeTone(start: t0, firstFrame: frame, frames: 1024, sampleRate: 48_000, channels: 2, frequency: 440)) {
+                audio.append(chunk)
+            }
             frame += 1024
         }
 
         // Simulate a 44.1 kHz mono microphone speaking between 2 s and 3 s.
-        var mic: [CMSampleBuffer] = []
+        var mic: [AudioChunk] = []
         var micFrame = 88_200
         while micFrame < 132_300 {
-            mic.append(makeTone(start: t0, firstFrame: micFrame, frames: 512, sampleRate: 44_100, channels: 1, frequency: 660))
+            if let chunk = AudioChunk(sampleBuffer: makeTone(start: t0, firstFrame: micFrame, frames: 512, sampleRate: 44_100, channels: 1, frequency: 660)) {
+                mic.append(chunk)
+            }
             micFrame += 512
         }
 

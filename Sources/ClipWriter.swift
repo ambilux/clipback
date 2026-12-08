@@ -1,13 +1,92 @@
 import AVFoundation
 import CoreMedia
 
+/// Owned PCM audio chunk copied immediately out of ScreenCaptureKit / AVCaptureSession
+/// so system buffer pools are never held across the replay window.
+struct AudioChunk {
+    let pts: CMTime
+    let duration: CMTime
+    let sampleRate: Double
+    let channels: Int
+    let frameCount: Int
+    /// Interleaved 32-bit float samples (`frameCount * channels`).
+    let samples: [Float]
+
+    var endTime: CMTime { CMTimeAdd(pts, duration) }
+
+    init?(sampleBuffer: CMSampleBuffer, pts overridePTS: CMTime? = nil) {
+        guard let formatDescription = sampleBuffer.formatDescription,
+              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(formatDescription)?.pointee,
+              asbd.mFormatID == kAudioFormatLinearPCM,
+              asbd.mSampleRate > 0,
+              asbd.mChannelsPerFrame > 0 else { return nil }
+        let frames = CMSampleBufferGetNumSamples(sampleBuffer)
+        guard frames > 0 else { return nil }
+
+        let format = AVAudioFormat(cmAudioFormatDescription: formatDescription)
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)) else {
+            return nil
+        }
+        buffer.frameLength = AVAudioFrameCount(frames)
+        let status = CMSampleBufferCopyPCMDataIntoAudioBufferList(
+            sampleBuffer, at: 0, frameCount: Int32(frames), into: buffer.mutableAudioBufferList
+        )
+        guard status == noErr else { return nil }
+
+        let ch = Int(format.channelCount)
+        let interleaved = format.isInterleaved
+        var out: [Float]
+        if let data = buffer.floatChannelData {
+            if interleaved || ch == 1 {
+                out = Array(UnsafeBufferPointer(start: data[0], count: frames * ch))
+            } else {
+                out = [Float](repeating: 0, count: frames * ch)
+                for f in 0..<frames {
+                    for c in 0..<ch {
+                        out[f * ch + c] = data[c][f]
+                    }
+                }
+            }
+        } else if let data = buffer.int16ChannelData {
+            out = [Float](repeating: 0, count: frames * ch)
+            for f in 0..<frames {
+                for c in 0..<ch {
+                    let raw = interleaved ? data[0][f * ch + c] : data[c][f]
+                    out[f * ch + c] = Float(raw) / 32_768
+                }
+            }
+        } else if let data = buffer.int32ChannelData {
+            out = [Float](repeating: 0, count: frames * ch)
+            for f in 0..<frames {
+                for c in 0..<ch {
+                    let raw = interleaved ? data[0][f * ch + c] : data[c][f]
+                    out[f * ch + c] = Float(raw) / 2_147_483_648
+                }
+            }
+        } else {
+            return nil
+        }
+
+        let resolvedPTS = overridePTS ?? sampleBuffer.presentationTimeStamp
+        let dur = sampleBuffer.duration.isValid && sampleBuffer.duration.seconds > 0
+            ? sampleBuffer.duration
+            : CMTime(value: CMTimeValue(frames), timescale: CMTimeScale(asbd.mSampleRate))
+        self.pts = resolvedPTS
+        self.duration = dur
+        self.sampleRate = asbd.mSampleRate
+        self.channels = ch
+        self.frameCount = frames
+        self.samples = out
+    }
+}
+
 /// Turns a snapshot of the replay buffer into an .mp4 file.
 /// Video is copied as-is (already H.264), audio is encoded to AAC.
 enum ClipWriter {
     static func write(
         video: [CMSampleBuffer],
-        audio: [CMSampleBuffer],
-        microphone: [CMSampleBuffer] = [],
+        audio: [AudioChunk],
+        microphone: [AudioChunk] = [],
         includeAudio: Bool,
         includeMicrophone: Bool = false,
         start: CMTime, end: CMTime, to url: URL
@@ -99,9 +178,8 @@ enum ClipWriter {
     struct AudioStats {
         var received = 0
         var used = 0
-        var failed = 0
-        var skipped = 0
         var outside = 0
+        var usedSeconds: Double = 0
         var peak: Float = 0
         var firstFormat: String?
 
@@ -110,15 +188,15 @@ enum ClipWriter {
         }
 
         var summary: String {
-            "\(received) buffers received, \(used) used, \(failed) unreadable, " +
-            "\(skipped) skipped (format), \(outside) outside clip, peak \(peakText)" +
+            String(format: "%d buffers (%d used, %.1f s, %d outside), peak %@",
+                   received, used, usedSeconds, outside, peakText) +
             (firstFormat.map { ", format \($0)" } ?? "")
         }
     }
 
     static func continuousAudio(
-        system: [CMSampleBuffer],
-        microphone: [CMSampleBuffer] = [],
+        system: [AudioChunk],
+        microphone: [AudioChunk] = [],
         start: CMTime,
         end: CMTime
     ) -> ([CMSampleBuffer], AudioStats, AudioStats) {
@@ -193,86 +271,41 @@ enum ClipWriter {
         return (result, audioStats, micStats)
     }
 
-    /// Places one stream's buffers onto a `sampleRate` stereo float timeline,
-    /// linearly resampling buffers whose native rate differs from `sampleRate`.
+    /// Places one stream's chunks onto a `sampleRate` stereo float timeline,
+    /// linearly resampling chunks whose native rate differs from `sampleRate`.
     private static func renderTrack(
-        from samples: [CMSampleBuffer],
+        from chunks: [AudioChunk],
         start: CMTime,
         totalFrames: Int,
         sampleRate: Double,
         channels: Int
     ) -> ([Float], AudioStats) {
         var stats = AudioStats()
-        stats.received = samples.count
+        stats.received = chunks.count
         var pcm = [Float](repeating: 0, count: totalFrames * channels)
-        for sample in samples {
-            guard let formatDescription = sample.formatDescription,
-                  let desc = streamDescription(sample),
-                  desc.mFormatID == kAudioFormatLinearPCM,
-                  desc.mSampleRate > 0,
-                  desc.mChannelsPerFrame > 0
-            else {
-                stats.skipped += 1
-                continue
-            }
-            let format = AVAudioFormat(cmAudioFormatDescription: formatDescription)
+        for chunk in chunks {
             if stats.firstFormat == nil {
-                stats.firstFormat = "\(Int(desc.mSampleRate)) Hz, \(desc.mChannelsPerFrame) ch, " +
-                    "\(desc.mBitsPerChannel) bit, flags \(desc.mFormatFlags)"
+                stats.firstFormat = "\(Int(chunk.sampleRate)) Hz, \(chunk.channels) ch"
             }
-            let frameCount = CMSampleBufferGetNumSamples(sample)
-            let srcRate = desc.mSampleRate
+            let frameCount = chunk.frameCount
+            let srcRate = chunk.sampleRate
             let sameRate = abs(srcRate - sampleRate) < 1
             let outCount = sameRate ? frameCount : Int((Double(frameCount) * sampleRate / srcRate).rounded())
-            let offset = Int((CMTimeSubtract(sample.presentationTimeStamp, start).seconds * sampleRate).rounded())
+            let offset = Int((CMTimeSubtract(chunk.pts, start).seconds * sampleRate).rounded())
             if frameCount <= 0 || outCount <= 0 || offset + outCount <= 0 || offset >= totalFrames {
                 stats.outside += 1
                 continue
             }
 
-            // Let Core Media copy the samples into a buffer we own. This works for every
-            // PCM layout (interleaved or not, contiguous memory or not).
-            guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frameCount)) else {
-                stats.failed += 1
-                continue
-            }
-            buffer.frameLength = AVAudioFrameCount(frameCount)
-            let status = CMSampleBufferCopyPCMDataIntoAudioBufferList(
-                sample, at: 0, frameCount: Int32(frameCount), into: buffer.mutableAudioBufferList
-            )
-            guard status == noErr else {
-                stats.failed += 1
-                continue
-            }
-            guard buffer.floatChannelData != nil || buffer.int16ChannelData != nil || buffer.int32ChannelData != nil else {
-                stats.skipped += 1
-                continue
-            }
-
-            let sourceChannels = Int(format.channelCount)
-            let interleaved = format.isInterleaved
-            func value(_ frame: Int, _ channel: Int) -> Float {
-                if let data = buffer.floatChannelData {
-                    return interleaved ? data[0][frame * sourceChannels + channel] : data[channel][frame]
-                }
-                if let data = buffer.int16ChannelData {
-                    let raw = interleaved ? data[0][frame * sourceChannels + channel] : data[channel][frame]
-                    return Float(raw) / 32_768
-                }
-                if let data = buffer.int32ChannelData {
-                    let raw = interleaved ? data[0][frame * sourceChannels + channel] : data[channel][frame]
-                    return Float(raw) / 2_147_483_648
-                }
-                return 0
-            }
-
+            let sourceChannels = chunk.channels
+            let samples = chunk.samples
             if sameRate {
                 for frame in 0..<frameCount {
                     let target = offset + frame
                     if target < 0 { continue }
                     if target >= totalFrames { break }
                     for c in 0..<channels {
-                        let v = value(frame, min(c, sourceChannels - 1))  // mono → both sides
+                        let v = samples[frame * sourceChannels + min(c, sourceChannels - 1)]
                         pcm[target * channels + c] = v
                         stats.peak = max(stats.peak, abs(v))
                     }
@@ -289,20 +322,17 @@ enum ClipWriter {
                     let frac = Float(srcPos - Double(i0))
                     for c in 0..<channels {
                         let sc = min(c, sourceChannels - 1)
-                        let v = value(i0, sc) * (1 - frac) + value(i1, sc) * frac
+                        let v = samples[i0 * sourceChannels + sc] * (1 - frac)
+                              + samples[i1 * sourceChannels + sc] * frac
                         pcm[target * channels + c] = v
                         stats.peak = max(stats.peak, abs(v))
                     }
                 }
             }
             stats.used += 1
+            stats.usedSeconds += Double(frameCount) / srcRate
         }
         return (pcm, stats)
-    }
-
-    private static func streamDescription(_ sample: CMSampleBuffer) -> AudioStreamBasicDescription? {
-        guard let format = sample.formatDescription else { return nil }
-        return CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee
     }
 
     /// Appends all samples to one input as fast as the writer accepts them.
