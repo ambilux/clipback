@@ -210,18 +210,17 @@ enum ClipWriter {
         )
         let micStats: AudioStats
         if !microphone.isEmpty {
-            let (micPCM, stats) = renderTrack(
+            var (micPCM, stats) = renderTrack(
                 from: microphone, start: start, totalFrames: totalFrames, sampleRate: sampleRate, channels: channels
             )
             micStats = stats
-            // Compute gain from active speech loudness (90th-percentile 50 ms RMS) rather
-            // than the single highest sample, so one keyboard tap or bump can't drag the
-            // whole clip's voice volume down.
+            // 1. High-pass filter at 85 Hz removes low desk thumps, breath puffs and fan hum.
+            Self.highPassFilter(&micPCM, channels: channels, sampleRate: sampleRate, cutoffHz: 85)
+            // 2. Gentle voice boost from active speech loudness (capped at +9.5 dB so room
+            //    noise stays quiet), paired with a smooth envelope limiter capped at -3.7 dB
+            //    so sudden clicks or bumps never distort or get painfully loud.
             let micGain = Self.speechGain(for: micPCM, channels: channels, sampleRate: sampleRate)
-            for i in 0..<pcm.count {
-                let boostedMic = Self.softLimit(micPCM[i] * micGain)
-                pcm[i] = max(-1, min(1, pcm[i] + boostedMic))
-            }
+            Self.mixMicrophone(micPCM, into: &pcm, gain: micGain, channels: channels, sampleRate: sampleRate)
         } else {
             micStats = AudioStats()
         }
@@ -377,8 +376,28 @@ enum ClipWriter {
         return (pcm, stats)
     }
 
-    /// Estimates a steady voice gain from 50 ms active-speech RMS windows (90th percentile),
-    /// ignoring silence and brief transients like keyboard taps. Capped at +14 dB.
+    /// Single-pole high-pass filter to attenuate low-frequency rumble, desk bumps and air puffs.
+    private static func highPassFilter(_ pcm: inout [Float], channels: Int, sampleRate: Double, cutoffHz: Double) {
+        let rc = 1.0 / (2.0 * Double.pi * cutoffHz)
+        let dt = 1.0 / sampleRate
+        let alpha = Float(rc / (rc + dt))
+        var prevIn = [Float](repeating: 0, count: channels)
+        var prevOut = [Float](repeating: 0, count: channels)
+        let frames = pcm.count / channels
+        for f in 0..<frames {
+            let base = f * channels
+            for c in 0..<channels {
+                let x = pcm[base + c]
+                let y = alpha * (prevOut[c] + x - prevIn[c])
+                prevIn[c] = x
+                prevOut[c] = y
+                pcm[base + c] = y
+            }
+        }
+    }
+
+    /// Estimates a gentle voice gain from 50 ms active-speech RMS windows (90th percentile),
+    /// ignoring silence and brief transients like keyboard taps. Capped at +9.5 dB (3x).
     private static func speechGain(for pcm: [Float], channels: Int, sampleRate: Double) -> Float {
         let windowFrames = max(1, Int(sampleRate * 0.05))
         let step = windowFrames * channels
@@ -402,15 +421,42 @@ enum ClipWriter {
         guard !activeRMS.isEmpty else { return 1.0 }
         activeRMS.sort()
         let p90 = activeRMS[min(activeRMS.count - 1, Int(Double(activeRMS.count - 1) * 0.9))]
-        return min(5.0, max(1.0, 0.12 / p90))
+        return min(3.0, max(1.0, 0.08 / p90))
     }
 
-    /// Linear up to 0.7, smoothly soft-limited above so boosted transients never clip harshly.
-    private static func softLimit(_ x: Float) -> Float {
-        let ax = abs(x)
-        if ax <= 0.7 { return x }
-        let limited = 0.7 + 0.28 * tanhf((ax - 0.7) / 0.3)
-        return x >= 0 ? limited : -limited
+    /// Mixes microphone PCM into the main buffer through a smooth envelope limiter
+    /// (1 ms attack, 120 ms release, -3.7 dB ceiling) so loud clicks or bumps are
+    /// attenuated smoothly instead of distorting or hurting the ears.
+    private static func mixMicrophone(
+        _ micPCM: [Float],
+        into pcm: inout [Float],
+        gain: Float,
+        channels: Int,
+        sampleRate: Double
+    ) {
+        let ceiling: Float = 0.65
+        let attack = expf(-1.0 / Float(0.001 * sampleRate))
+        let release = expf(-1.0 / Float(0.120 * sampleRate))
+        var env: Float = 0
+        let frames = min(micPCM.count, pcm.count) / channels
+        for f in 0..<frames {
+            let base = f * channels
+            var framePeak: Float = 0
+            for c in 0..<channels {
+                framePeak = max(framePeak, abs(micPCM[base + c] * gain))
+            }
+            if framePeak > env {
+                env = attack * env + (1 - attack) * framePeak
+            } else {
+                env = release * env + (1 - release) * framePeak
+            }
+            let limitGain: Float = env > ceiling ? (ceiling / env) : 1.0
+            let totalGain = gain * limitGain
+            for c in 0..<channels {
+                let micSample = max(-ceiling, min(ceiling, micPCM[base + c] * totalGain))
+                pcm[base + c] = max(-1, min(1, pcm[base + c] + micSample))
+            }
+        }
     }
 
     /// Appends all samples to one input as fast as the writer accepts them.
