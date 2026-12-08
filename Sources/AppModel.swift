@@ -1,8 +1,22 @@
 import AppKit
+import AVFoundation
 import Carbon.HIToolbox
 import CoreGraphics
 import ServiceManagement
 import SwiftUI
+
+enum CaptureSource: String, CaseIterable, Identifiable {
+    case display, application
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .display: return "Display"
+        case .application: return "Single app"
+        }
+    }
+}
 
 enum Resolution: String, CaseIterable, Identifiable {
     case p720, p1080, p1440, native
@@ -113,18 +127,48 @@ final class AppModel: ObservableObject {
 
     enum Status: Equatable {
         case starting, recording, paused, needsPermission
+        case needsApp
+        case waitingForApp(String)
         case failed(String)
     }
 
     @Published private(set) var status: Status = .starting
     @Published private(set) var isSaving = false
     @Published private(set) var flashSaved = false
+    @Published private(set) var microphonePermissionDenied = false
+    @Published private(set) var availableDisplays: [DisplayOption] = []
+    @Published private(set) var runningApps: [AppOption] = []
+    @Published private(set) var microphones: [MicrophoneOption] = []
+    @Published private(set) var availableUpdate: UpdateChecker.UpdateInfo?
+    @Published private(set) var isCheckingUpdates = false
+    @Published private(set) var updateStatusText: String?
     /// Every saved clip that still exists, newest first, from all folders ever used.
     @Published private(set) var clips: [Clip] = []
     var recentClips: [Clip] { Array(clips.prefix(5)) }
     @Published private(set) var message: String?
 
     // Settings that change how the screen is recorded restart the recorder.
+    @Published var captureSource: CaptureSource {
+        didSet { defaults.set(captureSource.rawValue, forKey: "captureSource"); restart() }
+    }
+    /// Display to record: 0 = whichever display has the menu bar.
+    @Published var displayID: UInt32 {
+        didSet {
+            defaults.set(Int(displayID), forKey: "displayID")
+            defaults.set(Self.displays().first { $0.id == displayID }?.name, forKey: "displayName")
+            restart()
+        }
+    }
+    /// Bundle ID of the single app to record when `captureSource == .application`.
+    @Published var appBundleID: String {
+        didSet {
+            defaults.set(appBundleID, forKey: "appBundleID")
+            if let name = Self.runningApplications().first(where: { $0.id == appBundleID })?.name {
+                defaults.set(name, forKey: "appName")
+            }
+            restart()
+        }
+    }
     @Published var clipSeconds: Int {
         didSet { defaults.set(clipSeconds, forKey: "clipSeconds"); restart() }
     }
@@ -143,12 +187,15 @@ final class AppModel: ObservableObject {
     @Published var recordAudio: Bool {
         didSet { defaults.set(recordAudio, forKey: "recordAudio"); restart() }
     }
-    /// Display to record: 0 = whichever display has the menu bar.
-    @Published var displayID: UInt32 {
+    @Published var recordMicrophone: Bool {
+        didSet { defaults.set(recordMicrophone, forKey: "recordMicrophone"); restart() }
+    }
+    /// Microphone device uniqueID; empty = system default microphone.
+    @Published var microphoneID: String {
         didSet {
-            defaults.set(Int(displayID), forKey: "displayID")
-            defaults.set(Self.displays().first { $0.id == displayID }?.name, forKey: "displayName")
-            restart()
+            defaults.set(microphoneID, forKey: "microphoneID")
+            defaults.set(Self.availableMicrophones().first { $0.id == microphoneID }?.name, forKey: "microphoneName")
+            if recordMicrophone { restart() }
         }
     }
 
@@ -169,6 +216,12 @@ final class AppModel: ObservableObject {
     @Published var launchAtLogin: Bool {
         didSet { applyLaunchAtLogin() }
     }
+    @Published var checkForUpdates: Bool {
+        didSet {
+            defaults.set(checkForUpdates, forKey: "checkForUpdates")
+            scheduleUpdateChecks()
+        }
+    }
 
     /// Presets that macOS already uses on this Mac (checked once at launch).
     let shortcutsUsedByMacOS = Set(ShortcutPreset.allCases.filter(\.isUsedByMacOS))
@@ -177,17 +230,22 @@ final class AppModel: ObservableObject {
     private let recorder = ReplayRecorder()
     private var hotKey: HotKey?
     private var restartTask: Task<Void, Never>?
+    private var updateTask: Task<Void, Never>?
     private var launched = false
 
     private init() {
         let d = UserDefaults.standard
+        captureSource = CaptureSource(rawValue: d.string(forKey: "captureSource") ?? "") ?? .display
+        displayID = UInt32(d.integer(forKey: "displayID"))
+        appBundleID = d.string(forKey: "appBundleID") ?? ""
         clipSeconds = d.object(forKey: "clipSeconds") as? Int ?? 30
         resolution = Resolution(rawValue: d.string(forKey: "resolution") ?? "") ?? .p1080
         fps = d.object(forKey: "fps") as? Int ?? 60
         videoQuality = VideoQuality(rawValue: d.string(forKey: "videoQuality") ?? "") ?? .medium
         codec = VideoCodec(rawValue: d.string(forKey: "codec") ?? "") ?? .h264
         recordAudio = d.object(forKey: "recordAudio") as? Bool ?? true
-        displayID = UInt32(d.integer(forKey: "displayID"))
+        recordMicrophone = d.object(forKey: "recordMicrophone") as? Bool ?? false
+        microphoneID = d.string(forKey: "microphoneID") ?? ""
         if let path = d.string(forKey: "saveFolder") {
             saveFolder = URL(fileURLWithPath: path, isDirectory: true)
         } else {
@@ -201,6 +259,8 @@ final class AppModel: ObservableObject {
             saveSound = (d.object(forKey: "playSound") as? Bool ?? true) ? "Glass" : ""
         }
         launchAtLogin = SMAppService.mainApp.status == .enabled
+        checkForUpdates = d.object(forKey: "checkForUpdates") as? Bool ?? true
+        refreshDevices()
     }
 
     /// The sounds macOS ships with (Glass, Ping, Pop, …), sorted by name.
@@ -233,6 +293,20 @@ final class AppModel: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor in self?.restartUnlessPaused() }
         }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            let bundleID = app?.bundleIdentifier
+            Task { @MainActor in self?.appLaunched(bundleID) }
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            let bundleID = app?.bundleIdentifier
+            Task { @MainActor in self?.appTerminated(bundleID) }
+        }
         // macOS also sends this when only the Dock or menu bar changes (for example when
         // Clipback's Dock icon appears with a window). Restart only if the display really
         // changed, otherwise the buffer would be thrown away for nothing.
@@ -242,18 +316,68 @@ final class AppModel: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor in self?.screenParametersChanged() }
         }
+        NotificationCenter.default.addObserver(
+            forName: AVCaptureDevice.wasConnectedNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.audioDevicesChanged() }
+        }
+        NotificationCenter.default.addObserver(
+            forName: AVCaptureDevice.wasDisconnectedNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.audioDevicesChanged() }
+        }
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.checkMicrophonePermissionAfterReturn() }
+        }
 
         restart()
+        UpdateNotifier.shared.install()
+        scheduleUpdateChecks()
     }
 
     func restart() {
         guard launched else { return }
-        let settings = CaptureSettings(
+        refreshDevices()
+
+        let target: CaptureTarget
+        switch captureSource {
+        case .display:
+            target = .display(resolvedDisplayID)
+        case .application:
+            guard !appBundleID.isEmpty else {
+                let previous = restartTask
+                restartTask = Task {
+                    await previous?.value
+                    await recorder.stop()
+                    status = .needsApp
+                }
+                return
+            }
+            guard Self.isAppRunning(appBundleID) else {
+                let name = selectedAppName
+                let previous = restartTask
+                restartTask = Task {
+                    await previous?.value
+                    await recorder.stop()
+                    status = .waitingForApp(name)
+                }
+                return
+            }
+            target = .application(bundleID: appBundleID)
+        }
+
+        let wantMic = recordMicrophone
+        let chosenMicID = resolvedMicrophoneID
+        let baseSettings = CaptureSettings(
             bufferSeconds: Double(clipSeconds),
             maxHeight: resolution.maxHeight,
             fps: fps,
             captureAudio: recordAudio,
-            displayID: resolvedDisplayID,
+            captureMicrophone: wantMic,
+            microphoneID: chosenMicID,
+            target: target,
             codec: codec,
             bitsPerPixel: videoQuality.bitsPerPixel
         )
@@ -261,13 +385,43 @@ final class AppModel: ObservableObject {
         status = .starting
         restartTask = Task {
             await previous?.value
+            var settings = baseSettings
+            if wantMic {
+                let granted = await ensureMicrophoneAccess()
+                settings.captureMicrophone = granted
+                microphonePermissionDenied = !granted
+            } else {
+                microphonePermissionDenied = false
+            }
             do {
                 try await recorder.start(settings)
                 status = .recording
+            } catch ClipError.appNotRunning {
+                status = .waitingForApp(selectedAppName)
             } catch {
                 status = CGPreflightScreenCaptureAccess() ? .failed(error.localizedDescription) : .needsPermission
             }
         }
+    }
+
+    private func ensureMicrophoneAccess() async -> Bool {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            return true
+        case .notDetermined:
+            return await AVCaptureDevice.requestAccess(for: .audio)
+        case .denied, .restricted:
+            return false
+        @unknown default:
+            return false
+        }
+    }
+
+    private func checkMicrophonePermissionAfterReturn() {
+        guard recordMicrophone, microphonePermissionDenied,
+              AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
+        microphonePermissionDenied = false
+        restartUnlessPaused()
     }
 
     func pause() {
@@ -283,9 +437,47 @@ final class AppModel: ObservableObject {
         if status != .paused { restart() }
     }
 
+    private func appLaunched(_ bundleID: String?) {
+        refreshRunningApps()
+        guard captureSource == .application,
+              let bundleID, bundleID == appBundleID,
+              status != .paused else { return }
+        Task {
+            // Give the app a moment to create its first window on the right display.
+            try? await Task.sleep(for: .milliseconds(400))
+            guard captureSource == .application, appBundleID == bundleID, status != .paused else { return }
+            restart()
+        }
+    }
+
+    private func appTerminated(_ bundleID: String?) {
+        refreshRunningApps()
+        guard captureSource == .application,
+              let bundleID, bundleID == appBundleID,
+              !Self.isAppRunning(bundleID),
+              status != .paused else { return }
+        let name = selectedAppName
+        let previous = restartTask
+        restartTask = Task {
+            await previous?.value
+            await recorder.stop()
+            if captureSource == .application, appBundleID == bundleID, status != .paused {
+                status = .waitingForApp(name)
+            }
+        }
+    }
+
+    private func audioDevicesChanged() {
+        refreshMicrophones()
+        if recordMicrophone && !microphoneID.isEmpty {
+            restartUnlessPaused()
+        }
+    }
+
     private var recordedDisplay = ""
 
     private func screenParametersChanged() {
+        refreshDisplays()
         let current = mainDisplaySignature()
         guard current != recordedDisplay else { return }
         Log.write("display changed (\(recordedDisplay) → \(current)), restarting capture")
@@ -299,11 +491,40 @@ final class AppModel: ObservableObject {
         return "\(id):\(CGDisplayPixelsWide(id))x\(CGDisplayPixelsHigh(id))"
     }
 
-    // MARK: Displays
+    // MARK: Displays, apps and microphones
 
     struct DisplayOption: Identifiable, Hashable {
         let id: UInt32
         let name: String
+    }
+
+    struct AppOption: Identifiable, Hashable {
+        let id: String  // bundle identifier
+        let name: String
+    }
+
+    struct MicrophoneOption: Identifiable, Hashable {
+        let id: String  // AVCaptureDevice uniqueID
+        let name: String
+    }
+
+    func refreshDevices() {
+        refreshDisplays()
+        refreshRunningApps()
+        refreshMicrophones()
+        checkMicrophonePermissionAfterReturn()
+    }
+
+    private func refreshDisplays() {
+        availableDisplays = Self.displays()
+    }
+
+    private func refreshRunningApps() {
+        runningApps = Self.runningApplications()
+    }
+
+    private func refreshMicrophones() {
+        microphones = Self.availableMicrophones()
     }
 
     /// All connected displays, named like in System Settings.
@@ -313,6 +534,47 @@ final class AppModel: ObservableObject {
             else { return nil }
             return DisplayOption(id: number.uint32Value, name: screen.localizedName)
         }
+    }
+
+    /// All open regular applications (excluding Clipback itself), sorted by name.
+    static func runningApplications() -> [AppOption] {
+        let selfID = Bundle.main.bundleIdentifier
+        var seen = Set<String>()
+        var result: [AppOption] = []
+        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
+            guard let bundleID = app.bundleIdentifier, !bundleID.isEmpty, bundleID != selfID,
+                  seen.insert(bundleID).inserted else { continue }
+            result.append(AppOption(id: bundleID, name: app.localizedName ?? bundleID))
+        }
+        return result.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    static func isAppRunning(_ bundleID: String) -> Bool {
+        NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == bundleID && !$0.isTerminated }
+    }
+
+    /// All connected audio input devices, sorted by name.
+    static func availableMicrophones() -> [MicrophoneOption] {
+        let session = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.microphone], mediaType: .audio, position: .unspecified
+        )
+        return session.devices
+            .map { MicrophoneOption(id: $0.uniqueID, name: $0.localizedName) }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    var savedDisplayName: String {
+        defaults.string(forKey: "displayName") ?? "Display"
+    }
+
+    var selectedAppName: String {
+        runningApps.first(where: { $0.id == appBundleID })?.name
+            ?? defaults.string(forKey: "appName")
+            ?? appBundleID
+    }
+
+    var savedMicrophoneName: String {
+        defaults.string(forKey: "microphoneName") ?? "Microphone"
     }
 
     /// The chosen display if it's connected (matched by ID, then by name), else nil = main display.
@@ -326,17 +588,25 @@ final class AppModel: ObservableObject {
         return nil
     }
 
-    private var recordedScreen: NSScreen? {
-        let id = resolvedDisplayID ?? CGMainDisplayID()
-        return NSScreen.screens.first {
-            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id
-        } ?? NSScreen.main
+    /// The chosen microphone if it's connected (matched by ID, then by name), else nil = system default.
+    var resolvedMicrophoneID: String? {
+        guard !microphoneID.isEmpty else { return nil }
+        let all = Self.availableMicrophones()
+        if all.contains(where: { $0.id == microphoneID }) { return microphoneID }
+        if let name = defaults.string(forKey: "microphoneName"), let match = all.first(where: { $0.name == name }) {
+            return match.id
+        }
+        return nil
     }
 
     private func captureStopped(_ error: Error) {
         // -3817: the user clicked "Stop" in the system's screen recording indicator.
         if (error as NSError).code == -3817 {
             status = .paused
+            return
+        }
+        if captureSource == .application && !appBundleID.isEmpty && !Self.isAppRunning(appBundleID) {
+            status = .waitingForApp(selectedAppName)
             return
         }
         status = .failed(error.localizedDescription)
@@ -490,6 +760,61 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func openMicrophoneSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    // MARK: Updates
+
+    private func scheduleUpdateChecks() {
+        updateTask?.cancel()
+        updateTask = nil
+        guard launched, checkForUpdates, !Self.isSnapshot else { return }
+        updateTask = Task { [weak self] in
+            // Wait a few seconds after launch, then check once every 24 hours.
+            try? await Task.sleep(for: .seconds(5))
+            while !Task.isCancelled {
+                await self?.performUpdateCheck(manual: false)
+                try? await Task.sleep(for: .seconds(24 * 60 * 60))
+            }
+        }
+    }
+
+    func checkForUpdatesNow() {
+        guard !isCheckingUpdates else { return }
+        Task { await performUpdateCheck(manual: true) }
+    }
+
+    func openAvailableUpdate() {
+        guard let url = availableUpdate?.url else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    private func performUpdateCheck(manual: Bool) async {
+        isCheckingUpdates = true
+        if manual { updateStatusText = "Checking…" }
+        let result = await UpdateChecker.check()
+        isCheckingUpdates = false
+        switch result {
+        case .available(let info):
+            availableUpdate = info
+            updateStatusText = nil
+            Log.write("update available: \(info.label) (\(info.id))")
+            if manual || defaults.string(forKey: "notifiedUpdateID") != info.id {
+                defaults.set(info.id, forKey: "notifiedUpdateID")
+                UpdateNotifier.shared.notify(info)
+            }
+        case .upToDate:
+            availableUpdate = nil
+            if manual { updateStatusText = "Up to date" }
+        case .failed(let reason):
+            Log.write("update check failed: \(reason)")
+            if manual { updateStatusText = "Couldn't check right now" }
+        }
+    }
+
     private static func fileName() -> String {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
@@ -542,38 +867,22 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Pixel size of the recording for the main screen and the chosen resolution.
-    var outputSize: (width: Int, height: Int) {
-        let screen = recordedScreen ?? NSScreen.screens.first
-        let scale = screen?.backingScaleFactor ?? 2
-        var width = (screen?.frame.width ?? 1512) * scale
-        var height = (screen?.frame.height ?? 982) * scale
-        let maxHeight = CGFloat(resolution.maxHeight)
-        if maxHeight > 0 && height > maxHeight {
-            width = width * maxHeight / height
-            height = maxHeight
-        }
-        return (Int(width / 2) * 2, Int(height / 2) * 2)
-    }
-
-    /// Rough size of one clip in MB (also what the buffer keeps in memory).
-    var estimatedClipMB: Int {
-        let size = outputSize
-        let bits = ReplayRecorder.bitrate(
-            width: size.width, height: size.height, fps: fps,
-            codec: codec, bitsPerPixel: videoQuality.bitsPerPixel
-        )
-        let audioBits = recordAudio ? 192_000.0 : 0
-        return max(1, Int((bits + audioBits) * Double(clipSeconds) / 8 / 1_000_000))
-    }
-
     // MARK: Display
 
     var statusText: String {
         switch status {
         case .starting: return "Starting…"
-        case .recording: return "● Recording – keeps the last \(Self.lengthLabel(clipSeconds))"
+        case .recording:
+            let mic = recordMicrophone && !microphonePermissionDenied
+            var subject = ""
+            if captureSource == .application && !appBundleID.isEmpty {
+                subject = " \(selectedAppName)"
+            }
+            if mic { subject += " + mic" }
+            return "● Recording\(subject) – keeps the last \(Self.lengthLabel(clipSeconds))"
         case .paused: return "Paused"
+        case .needsApp: return "Choose an app in Settings"
+        case .waitingForApp(let name): return "Waiting for \(name)…"
         case .needsPermission: return "Needs Screen Recording permission"
         case .failed(let message): return "Error: \(message)"
         }
@@ -585,7 +894,7 @@ final class AppModel: ObservableObject {
         if flashSaved { return Self.savedIcon }
         switch status {
         case .recording: return Self.logoIcon
-        case .starting, .paused: return Self.dimmedLogoIcon
+        case .starting, .paused, .needsApp, .waitingForApp: return Self.dimmedLogoIcon
         case .needsPermission, .failed: return Self.warningIcon
         }
     }

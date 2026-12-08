@@ -38,19 +38,30 @@ enum VideoCodec: String, CaseIterable, Identifiable {
     }
 }
 
+/// What part of the screen the recorder captures.
+enum CaptureTarget: Equatable {
+    /// Whole display (nil = whichever display has the menu bar).
+    case display(UInt32?)
+    /// Only windows belonging to this application (excludes notifications and other apps).
+    case application(bundleID: String)
+}
+
 /// What the recorder should capture.
 struct CaptureSettings: Equatable {
     var bufferSeconds: Double
     var maxHeight: Int      // 0 = native resolution
     var fps: Int
     var captureAudio: Bool
-    var displayID: UInt32? = nil    // nil = the display with the menu bar
+    var captureMicrophone: Bool = false
+    var microphoneID: String? = nil  // nil = system default microphone
+    var target: CaptureTarget = .display(nil)
     var codec: VideoCodec = .h264
     var bitsPerPixel: Double = 0.1
 }
 
 enum ClipError: LocalizedError {
     case noDisplay
+    case appNotRunning
     case encoder(OSStatus)
     case notRecording
     case nothingToSave
@@ -59,6 +70,7 @@ enum ClipError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .noDisplay: return "No display found to record."
+        case .appNotRunning: return "The selected application is not running."
         case .encoder(let status): return "Could not start the video encoder (\(status))."
         case .notRecording: return "Recording is not running."
         case .nothingToSave: return "Nothing recorded yet."
@@ -67,9 +79,9 @@ enum ClipError: LocalizedError {
     }
 }
 
-/// Captures the main display (and system audio) all the time and keeps only the last
-/// few seconds in memory: video already H.264-encoded by the hardware encoder,
-/// audio as raw PCM. Saving a clip just writes that buffer to an .mp4 file.
+/// Captures a display or a single application (plus system sound and optionally the microphone)
+/// all the time and keeps only the last few seconds in memory: video already encoded by the
+/// hardware encoder, audio as raw PCM. Saving a clip writes that buffer to an .mp4 file.
 final class ReplayRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Called on the main queue when capture stops by itself (permission revoked,
     /// user clicked "Stop" in the menu bar indicator, display went away, ...).
@@ -82,25 +94,46 @@ final class ReplayRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
     private var generation = 0
     private var bufferSeconds: Double = 30
     private var captureAudio = true
+    private var captureMicrophone = false
     private var audioBuffersSinceStart = 0
+    private var micBuffersSinceStart = 0
     private var videoRing: [CMSampleBuffer] = []
     private var audioRing: [CMSampleBuffer] = []
+    private var micRing: [CMSampleBuffer] = []
 
     // MARK: Start / stop
 
     func start(_ settings: CaptureSettings) async throws {
         await stop()
 
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        let wantedID = settings.displayID ?? CGMainDisplayID()
-        guard let display = content.displays.first(where: { $0.displayID == wantedID })
-                ?? content.displays.first(where: { $0.displayID == CGMainDisplayID() })
-                ?? content.displays.first else {
-            throw ClipError.noDisplay
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        let filter: SCContentFilter
+        let targetDescription: String
+        switch settings.target {
+        case .display(let displayID):
+            let wantedID = displayID ?? CGMainDisplayID()
+            guard let display = content.displays.first(where: { $0.displayID == wantedID })
+                    ?? content.displays.first(where: { $0.displayID == CGMainDisplayID() })
+                    ?? content.displays.first else {
+                throw ClipError.noDisplay
+            }
+            filter = SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
+            targetDescription = "display \(display.displayID)"
+        case .application(let bundleID):
+            let matchingApps = content.applications.filter { $0.bundleIdentifier == bundleID }
+            guard !matchingApps.isEmpty else {
+                throw ClipError.appNotRunning
+            }
+            guard let display = Self.display(for: bundleID, in: content)
+                    ?? content.displays.first(where: { $0.displayID == CGMainDisplayID() })
+                    ?? content.displays.first else {
+                throw ClipError.noDisplay
+            }
+            filter = SCContentFilter(display: display, including: matchingApps, exceptingWindows: [])
+            targetDescription = "app \(bundleID) on display \(display.displayID)"
         }
-        let filter = SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
 
-        // Output size: the display's pixel size, scaled down to the chosen height.
+        // Output size: the filter's pixel size, scaled down to the chosen height.
         let scale = CGFloat(filter.pointPixelScale)
         var width = filter.contentRect.width * scale
         var height = filter.contentRect.height * scale
@@ -108,8 +141,8 @@ final class ReplayRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
             width = width * CGFloat(settings.maxHeight) / height
             height = CGFloat(settings.maxHeight)
         }
-        let w = Int(width / 2) * 2
-        let h = Int(height / 2) * 2
+        let w = max(2, Int(width / 2) * 2)
+        let h = max(2, Int(height / 2) * 2)
 
         let config = SCStreamConfiguration()
         config.width = w
@@ -122,6 +155,10 @@ final class ReplayRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
         config.sampleRate = 48_000
         config.channelCount = 2
         config.excludesCurrentProcessAudio = true
+        config.captureMicrophone = settings.captureMicrophone
+        if settings.captureMicrophone {
+            config.microphoneCaptureDeviceID = settings.microphoneID
+        }
 
         let session = try Self.makeEncoder(
             width: w, height: h, fps: settings.fps,
@@ -132,20 +169,27 @@ final class ReplayRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
         if settings.captureAudio {
             try newStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
         }
+        if settings.captureMicrophone {
+            try newStream.addStreamOutput(self, type: .microphone, sampleHandlerQueue: queue)
+        }
 
         queue.sync {
             generation += 1
             encoder = session
             bufferSeconds = settings.bufferSeconds
             captureAudio = settings.captureAudio
+            captureMicrophone = settings.captureMicrophone
             audioBuffersSinceStart = 0
+            micBuffersSinceStart = 0
             videoRing.removeAll()
             audioRing.removeAll()
+            micRing.removeAll()
             stream = newStream
         }
 
-        Log.write("start capture display \(display.displayID), \(w)x\(h) @\(settings.fps) fps, \(settings.codec.rawValue), " +
-                  "buffer \(Int(settings.bufferSeconds)) s, sound \(settings.captureAudio ? "on" : "off")")
+        Log.write("start capture \(targetDescription), \(w)x\(h) @\(settings.fps) fps, \(settings.codec.rawValue), " +
+                  "buffer \(Int(settings.bufferSeconds)) s, sound \(settings.captureAudio ? "on" : "off"), " +
+                  "mic \(settings.captureMicrophone ? "on" : "off")")
         do {
             try await newStream.startCapture()
         } catch {
@@ -171,7 +215,29 @@ final class ReplayRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
             encoder = nil
             videoRing.removeAll()
             audioRing.removeAll()
+            micRing.removeAll()
         }
+    }
+
+    /// Picks the display that holds the largest visible window of `bundleID`.
+    private static func display(for bundleID: String, in content: SCShareableContent) -> SCDisplay? {
+        let appWindows = content.windows.filter {
+            $0.owningApplication?.bundleIdentifier == bundleID && $0.windowLayer == 0
+        }
+        let visible = appWindows.filter(\.isOnScreen)
+        let candidates = visible.isEmpty ? appWindows : visible
+        guard let mainWindow = candidates.max(by: {
+            $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height
+        }) else {
+            return nil
+        }
+        let best = content.displays
+            .map { display -> (SCDisplay, CGFloat) in
+                let overlap = display.frame.intersection(mainWindow.frame)
+                return (display, overlap.isNull ? 0 : overlap.width * overlap.height)
+            }
+            .max { $0.1 < $1.1 }
+        return (best?.1 ?? 0) > 0 ? best?.0 : nil
     }
 
     // MARK: Saving
@@ -185,9 +251,12 @@ final class ReplayRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
             }
             let video = self.videoRing
             let audio = self.audioRing
+            let mic = self.micRing
             let includeAudio = self.captureAudio
-            Log.write("save requested: \(video.count) frames and \(audio.count) audio buffers in memory, " +
-                      "\(self.audioBuffersSinceStart) audio buffers since capture start")
+            let includeMicrophone = self.captureMicrophone
+            Log.write("save requested: \(video.count) frames, \(audio.count) audio buffers " +
+                      "(\(self.audioBuffersSinceStart) since start), \(mic.count) mic buffers " +
+                      "(\(self.micBuffersSinceStart) since start)")
             var end = Self.now()
             if let last = video.last?.presentationTimeStamp,
                last > end || abs(CMTimeSubtract(end, last).seconds) > 3600 {
@@ -198,8 +267,14 @@ final class ReplayRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
                     try ClipWriter.write(
-                        video: video, audio: audio, includeAudio: includeAudio,
-                        start: start, end: end, to: url
+                        video: video,
+                        audio: audio,
+                        microphone: mic,
+                        includeAudio: includeAudio,
+                        includeMicrophone: includeMicrophone,
+                        start: start,
+                        end: end,
+                        to: url
                     )
                     completion(.success(url))
                 } catch {
@@ -227,7 +302,17 @@ final class ReplayRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
             }
             audioRing.append(sampleBuffer)
             prune()
-        default:
+        case .microphone:
+            micBuffersSinceStart += 1
+            if micBuffersSinceStart == 1, let format = sampleBuffer.formatDescription,
+               let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee {
+                Log.write("first mic buffer: \(Int(asbd.mSampleRate)) Hz, \(asbd.mChannelsPerFrame) ch, " +
+                          "\(asbd.mBitsPerChannel) bit, flags \(asbd.mFormatFlags), " +
+                          "\(CMSampleBufferGetNumSamples(sampleBuffer)) frames")
+            }
+            micRing.append(sampleBuffer)
+            prune()
+        @unknown default:
             break
         }
     }
@@ -289,12 +374,17 @@ final class ReplayRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
         if let firstVideo = videoRing.first?.presentationTimeStamp, firstVideo < audioCutoff {
             audioCutoff = firstVideo
         }
-        var dropAudio = 0
-        for sample in audioRing {
-            if CMTimeAdd(sample.presentationTimeStamp, sample.duration) >= audioCutoff { break }
-            dropAudio += 1
+        Self.pruneAudio(&audioRing, before: audioCutoff)
+        Self.pruneAudio(&micRing, before: audioCutoff)
+    }
+
+    private static func pruneAudio(_ ring: inout [CMSampleBuffer], before cutoff: CMTime) {
+        var drop = 0
+        for sample in ring {
+            if CMTimeAdd(sample.presentationTimeStamp, sample.duration) >= cutoff { break }
+            drop += 1
         }
-        if dropAudio > 0 { audioRing.removeFirst(dropAudio) }
+        if drop > 0 { ring.removeFirst(drop) }
     }
 
     /// Target bitrate in bits per second, clamped to a sane range.

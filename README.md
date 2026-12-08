@@ -13,7 +13,9 @@ There is no recording to start or stop and nothing to trim afterwards. The clip 
 ## Features
 
 - **Instant replay.** One shortcut saves the last 15 s, 30 s, 1 min … up to 5 min.
-- **Mac sound included.** Games, videos and calls end up in the clip, not just the picture.
+- **Display or single app.** Records your main display by default, or switch to a specific
+  monitor or a single application so notifications and other windows stay out of the clip.
+- **Mac sound & optional microphone.** Games, videos and calls end up in the clip by default. Turn on microphone recording in Settings whenever you want your voice mixed in too.
 - **Light on your Mac.** Frames go straight to the Apple Silicon video encoder and stay in RAM.
   Nothing is written to disk until you save. About 3 % CPU on an M4 at 1080p60.
 - **Fast saving.** A clip is written in well under a second, without re-encoding the video.
@@ -22,15 +24,18 @@ There is no recording to start or stop and nothing to trim afterwards. The clip 
   share or trash it.
 - **Nothing gets lost.** Clipback remembers every clip it saved, so changing the save folder
   doesn't hide older clips.
-- **Your settings.** Which display to record, save folder, resolution (720p to full Retina),
+- **Your settings.** Display or single app, which monitor or microphone to use, save folder, resolution (720p to full Retina),
   30 or 60 fps, quality, H.264 or HEVC, clip length, shortcut, the sound played when a
   clip is saved (or none), launch at login.
 - **Safe shortcuts.** Clipback checks your Mac's own keyboard shortcuts and never takes one
   that macOS uses.
-- **100 % local.** No account, no upload, no network access. Clips go to a folder you pick.
+- **100 % local recordings.** No account, no telemetry, no upload. Clips stay on your Mac.
+  An optional update check queries GitHub by this repository's permanent numeric ID (never by
+  username, so a future rename can't be hijacked) and only notifies you — turn it off anytime
+  in Settings.
 
 <p align="center">
-  <img src="docs/settings.png" alt="Clipback settings window" width="460">
+  <img src="docs/settings.png" alt="Clipback settings window" width="760">
 </p>
 
 ## Requirements
@@ -51,7 +56,8 @@ cd clipback
 Use `./build.sh --no-install` to only build into `build/`.
 
 On first launch macOS asks for **Screen & System Audio Recording** permission. Allow it,
-then let macOS quit and reopen Clipback.
+then let macOS quit and reopen Clipback. If you turn on microphone recording in Settings,
+macOS will also ask for **Microphone** permission.
 
 > The app is ad-hoc signed. macOS treats every rebuild as a new app, so you'll be asked for
 > the permission again after each build.
@@ -63,7 +69,7 @@ then let macOS quit and reopen Clipback.
 | **⌃⇧C** | Save the last seconds as a clip (changeable in Settings) |
 | Menu bar icon | Recent clips, pause or resume, Clips window, Settings |
 | **Show All Clips…** | Thumbnail grid with player. Double-click opens a clip in QuickTime Player |
-| **Settings…** | Display, clip length, resolution, fps, quality, format, sound, folder, shortcut, save sound |
+| **Settings…** | Display or single app, clip length, resolution, fps, quality, format, Mac sound, microphone, folder, shortcut, save sound |
 
 Clips are named like `Clip 2026-01-31 at 18.42.07.mp4` and go to `~/Movies/Clipback`
 by default.
@@ -83,13 +89,15 @@ loud the sound was. That tells you right away whether macOS delivered any sound.
 
 ## How it works
 
-1. **ScreenCaptureKit** captures the main display and system audio.
+1. **ScreenCaptureKit** captures the chosen display (or a single application's windows),
+   system audio, and optionally your microphone.
 2. Each frame goes to the hardware **H.264/HEVC encoder** (VideoToolbox).
 3. Encoded frames sit in a ring buffer in RAM. Older ones are dropped, always cutting at a
    keyframe so the oldest part stays playable.
 4. On save, the buffered video is copied into an `.mp4` as-is. macOS only delivers sound
    while something is playing, so Clipback rebuilds one gap-free audio track with silence
-   in between and encodes it to AAC. Picture and sound stay in sync.
+   in between (mixing and resampling the microphone if enabled) and encodes it to AAC.
+   Picture and sound stay in sync.
 
 ## Project layout
 
@@ -103,6 +111,7 @@ Sources/
   ClipWriter.swift      writes a buffer snapshot to .mp4
   HotKey.swift          global shortcut + check against macOS shortcuts
   Logo.swift            the logo, shared by app icon and menu bar icon
+  UpdateChecker.swift   optional GitHub update check via immutable repository ID
 Resources/              Info.plist, AppIcon.icns
 Tests/WriterTest.swift  offline test for the clip writer
 scripts/                icon, banner and screenshot tooling
@@ -122,7 +131,9 @@ swiftc -O -swift-version 5 -parse-as-library -target arm64-apple-macos15.0 \
 ```
 
 Expected: every clip is exactly 4.0 s. `gap.mp4` and `hevc.mp4` have the tone at 1–2 s
-and silence elsewhere, `silent.mp4` has a silent track, `noaudio.mp4` has no audio track.
+and silence elsewhere, `mixed.mp4` mixes a 48 kHz tone at 1–2 s with a resampled 44.1 kHz
+mono mic tone at 2–3 s, `miconly.mp4` has only the mic tone at 2–3 s, `silent.mp4` has a
+silent track, and `noaudio.mp4` has no audio track.
 
 **App icon** (drawn from `Sources/Logo.swift`):
 
@@ -143,7 +154,6 @@ python3 scripts/strip-png-metadata.py docs/*.png
 
 ## Ideas
 
-- Microphone as a separate track
-- Record a single window or game instead of the whole screen
+- Separate audio tracks for Mac sound and microphone
 - Trim editor in the Clips window
 - Custom shortcut recorder

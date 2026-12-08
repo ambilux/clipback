@@ -11,7 +11,9 @@ enum Main {
             UserDefaults.standard.setVolatileDomain(
                 ["saveFolder": AppModel.defaultFolder.path, "clipSeconds": 30, "resolution": "p1080",
                  "fps": 60, "videoQuality": "medium", "codec": "h264", "recordAudio": true,
-                 "shortcut": "controlShiftC", "saveSound": "Glass"],
+                 "recordMicrophone": false, "captureSource": "display", "displayID": 0,
+                 "microphoneID": "", "checkForUpdates": true, "shortcut": "controlShiftC",
+                 "saveSound": "Glass"],
                 forName: UserDefaults.argumentDomain
             )
         }
@@ -90,6 +92,9 @@ struct MenuContent: View {
         if let message = model.message {
             Text(message)
         }
+        if let update = model.availableUpdate {
+            Button("Update Available (\(update.label))…") { model.openAvailableUpdate() }
+        }
 
         Button(model.isSaving
                ? "Saving…"
@@ -102,12 +107,18 @@ struct MenuContent: View {
         case .needsPermission:
             Button("Open Screen Recording Settings…") { model.openPermissionSettings() }
             Button("Try Again") { model.restart() }
+        case .needsApp:
+            Button("Choose App in Settings…") { AppWindows.show(AppWindows.settings, using: openWindow) }
         case .failed:
             Button("Try Again") { model.restart() }
         case .paused:
             Button("Resume Recording") { model.restart() }
-        case .recording, .starting:
+        case .recording, .starting, .waitingForApp:
             Button("Pause Recording") { model.pause() }
+        }
+        if model.microphonePermissionDenied {
+            Text("Microphone access is off")
+            Button("Open Microphone Settings…") { model.openMicrophoneSettings() }
         }
 
         Divider()
@@ -254,96 +265,152 @@ struct SettingsView: View {
     @ObservedObject var model: AppModel
 
     var body: some View {
-        Form {
-            Section {
-                Picker("Display", selection: $model.displayID) {
-                    Text("Main display (with menu bar)").tag(UInt32(0))
-                    let displays = AppModel.displays()
-                    ForEach(displays) { Text($0.name).tag($0.id) }
-                    if model.displayID != 0 && !displays.contains(where: { $0.id == model.displayID }) {
-                        Text("\(UserDefaults.standard.string(forKey: "displayName") ?? "Display") (not connected)")
-                            .tag(model.displayID)
+        HStack(alignment: .top, spacing: -12) {
+            Form {
+                Section {
+                    Picker("Record", selection: $model.captureSource) {
+                        ForEach(CaptureSource.allCases) { Text($0.label).tag($0) }
                     }
-                }
-                Picker("Clip length", selection: $model.clipSeconds) {
-                    ForEach(AppModel.clipLengths, id: \.self) { Text(AppModel.lengthLabel($0)).tag($0) }
-                }
-                Picker("Resolution", selection: $model.resolution) {
-                    ForEach(Resolution.allCases) { Text($0.label).tag($0) }
-                }
-                Picker("Frame rate", selection: $model.fps) {
-                    Text("30 fps").tag(30)
-                    Text("60 fps").tag(60)
-                }
-                Picker("Quality", selection: $model.videoQuality) {
-                    ForEach(VideoQuality.allCases) { Text($0.label).tag($0) }
-                }
-                Picker("Format", selection: $model.codec) {
-                    ForEach(VideoCodec.allCases) { Text($0.label).tag($0) }
-                }
-                Toggle("Record Mac sound", isOn: $model.recordAudio)
-                LabeledContent("Clip size") {
-                    let size = model.outputSize
-                    Text(verbatim: "\(String(size.width))×\(String(size.height)) · about \(String(model.estimatedClipMB)) MB per clip")
+                    if model.captureSource == .display {
+                        Picker("Display", selection: $model.displayID) {
+                            Text("Main display (with menu bar)").tag(UInt32(0))
+                            ForEach(model.availableDisplays) { Text($0.name).tag($0.id) }
+                            if model.displayID != 0 && !model.availableDisplays.contains(where: { $0.id == model.displayID }) {
+                                Text("\(model.savedDisplayName) (not connected)")
+                                    .tag(model.displayID)
+                            }
+                        }
+                    } else {
+                        Picker("Application", selection: $model.appBundleID) {
+                            if model.appBundleID.isEmpty {
+                                Text("Choose an app…").tag("")
+                            }
+                            ForEach(model.runningApps) { Text($0.name).tag($0.id) }
+                            if !model.appBundleID.isEmpty && !model.runningApps.contains(where: { $0.id == model.appBundleID }) {
+                                Text("\(model.selectedAppName) (not running)")
+                                    .tag(model.appBundleID)
+                            }
+                        }
+                    }
+                    Picker("Clip length", selection: $model.clipSeconds) {
+                        ForEach(AppModel.clipLengths, id: \.self) { Text(AppModel.lengthLabel($0)).tag($0) }
+                    }
+                    Picker("Resolution", selection: $model.resolution) {
+                        ForEach(Resolution.allCases) { Text($0.label).tag($0) }
+                    }
+                    Picker("Frame rate", selection: $model.fps) {
+                        Text("30 fps").tag(30)
+                        Text("60 fps").tag(60)
+                    }
+                    Picker("Quality", selection: $model.videoQuality) {
+                        ForEach(VideoQuality.allCases) { Text($0.label).tag($0) }
+                    }
+                    Picker("Format", selection: $model.codec) {
+                        ForEach(VideoCodec.allCases) { Text($0.label).tag($0) }
+                    }
+                } header: {
+                    Text("Recording")
+                } footer: {
+                    Text(model.captureSource == .application
+                         ? "Single app excludes notifications and other windows. Changing these restarts the buffer."
+                         : "Changing these restarts the buffer, so the seconds before the change are not kept.")
+                        .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
-            } header: {
-                Text("Recording")
-            } footer: {
-                Text("Changing these restarts the buffer, so the seconds before the change are not kept.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
 
-            Section {
-                LabeledContent("Folder") {
-                    HStack(spacing: 8) {
-                        Text((model.saveFolder.path as NSString).abbreviatingWithTildeInPath)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .foregroundStyle(.secondary)
-                        Button("Change…") { model.chooseSaveFolder() }
+                Section("Audio") {
+                    Toggle("Record Mac sound", isOn: $model.recordAudio)
+                    Toggle("Record microphone", isOn: $model.recordMicrophone)
+                    if model.recordMicrophone {
+                        Picker("Microphone", selection: $model.microphoneID) {
+                            Text("System default").tag("")
+                            ForEach(model.microphones) { Text($0.name).tag($0.id) }
+                            if !model.microphoneID.isEmpty && !model.microphones.contains(where: { $0.id == model.microphoneID }) {
+                                Text("\(model.savedMicrophoneName) (not connected)")
+                                    .tag(model.microphoneID)
+                            }
+                        }
+                        if model.microphonePermissionDenied {
+                            HStack {
+                                Text("Allow microphone access in System Settings.")
+                                    .font(.footnote)
+                                    .foregroundStyle(.orange)
+                                Spacer()
+                                Button("Open Settings…") { model.openMicrophoneSettings() }
+                            }
+                        }
                     }
                 }
-                HStack {
-                    Button("Show in Finder") { model.openSaveFolder() }
-                    Spacer()
-                    if model.saveFolder.standardizedFileURL != AppModel.defaultFolder.standardizedFileURL {
-                        Button("Use Default Folder") { model.resetSaveFolder() }
-                    }
-                }
-                Picker("Shortcut to save", selection: $model.shortcut) {
-                    ForEach(ShortcutPreset.allCases) { preset in
-                        let taken = model.shortcutsUsedByMacOS.contains(preset)
-                        Text(taken ? "\(preset.label)  (used by macOS)" : preset.label)
-                            .tag(preset)
-                            .selectionDisabled(taken)
-                    }
-                }
-                Picker("Sound when saved", selection: $model.saveSound) {
-                    Text("None").tag("")
-                    Divider()
-                    ForEach(AppModel.systemSounds, id: \.self) { Text($0).tag($0) }
-                }
-            } header: {
-                Text("Saving")
-            } footer: {
-                Text(model.shortcutNote
-                     ?? "None of these replace a macOS shortcut. While Clipback runs, the chosen keys save a clip in every app.")
-                    .font(.footnote)
-                    .foregroundStyle(model.shortcutNote == nil ? Color.secondary : Color.orange)
             }
+            .formStyle(.grouped)
+            .scrollDisabled(true)
+            .frame(width: 415)
+            .fixedSize(horizontal: false, vertical: true)
 
-            Section("General") {
-                Toggle("Launch at login", isOn: $model.launchAtLogin)
+            Form {
+                Section {
+                    LabeledContent("Folder") {
+                        HStack(spacing: 8) {
+                            Text((model.saveFolder.path as NSString).abbreviatingWithTildeInPath)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .foregroundStyle(.secondary)
+                            Button("Change…") { model.chooseSaveFolder() }
+                        }
+                    }
+                    HStack {
+                        Button("Show in Finder") { model.openSaveFolder() }
+                        Spacer()
+                        if model.saveFolder.standardizedFileURL != AppModel.defaultFolder.standardizedFileURL {
+                            Button("Use Default Folder") { model.resetSaveFolder() }
+                        }
+                    }
+                    Picker("Shortcut to save", selection: $model.shortcut) {
+                        ForEach(ShortcutPreset.allCases) { preset in
+                            let taken = model.shortcutsUsedByMacOS.contains(preset)
+                            Text(taken ? "\(preset.label)  (used by macOS)" : preset.label)
+                                .tag(preset)
+                                .selectionDisabled(taken)
+                        }
+                    }
+                    Picker("Sound when saved", selection: $model.saveSound) {
+                        Text("None").tag("")
+                        Divider()
+                        ForEach(AppModel.systemSounds, id: \.self) { Text($0).tag($0) }
+                    }
+                } header: {
+                    Text("Saving")
+                } footer: {
+                    Text(model.shortcutNote
+                         ?? "None of these replace a macOS shortcut. While Clipback runs, the chosen keys save a clip in every app.")
+                        .font(.footnote)
+                        .foregroundStyle(model.shortcutNote == nil ? Color.secondary : Color.orange)
+                }
+
+                Section("General") {
+                    Toggle("Launch at login", isOn: $model.launchAtLogin)
+                    Toggle("Check for updates", isOn: $model.checkForUpdates)
+                    HStack {
+                        Button("Check Now") { model.checkForUpdatesNow() }
+                            .disabled(model.isCheckingUpdates)
+                        Spacer()
+                        if let update = model.availableUpdate {
+                            Button("Update (\(update.label))…") { model.openAvailableUpdate() }
+                        } else if let text = model.updateStatusText {
+                            Text(text)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
             }
+            .formStyle(.grouped)
+            .scrollDisabled(true)
+            .frame(width: 415)
+            .fixedSize(horizontal: false, vertical: true)
         }
-        .formStyle(.grouped)
-        // The window is exactly as tall as its content, so nothing needs to scroll.
-        // No rubber-band bounce either (that bounce caused the stutter).
-        .scrollBounceBehavior(.basedOnSize)
-        .frame(width: 480)
-        .fixedSize(horizontal: false, vertical: true)
+        .fixedSize()
+        .onAppear { model.refreshDevices() }
     }
 }
 

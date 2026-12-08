@@ -22,8 +22,16 @@ struct WriterTest {
         var audio: [CMSampleBuffer] = []
         var frame = 48_000
         while frame < 96_000 {
-            audio.append(makeTone(start: t0, firstFrame: frame, frames: 1024))
+            audio.append(makeTone(start: t0, firstFrame: frame, frames: 1024, sampleRate: 48_000, channels: 2, frequency: 440))
             frame += 1024
+        }
+
+        // Simulate a 44.1 kHz mono microphone speaking between 2 s and 3 s.
+        var mic: [CMSampleBuffer] = []
+        var micFrame = 88_200
+        while micFrame < 132_300 {
+            mic.append(makeTone(start: t0, firstFrame: micFrame, frames: 512, sampleRate: 44_100, channels: 1, frequency: 660))
+            micFrame += 512
         }
 
         try ClipWriter.write(video: video, audio: audio, includeAudio: true, start: t0, end: end,
@@ -32,10 +40,14 @@ struct WriterTest {
                              to: folder.appendingPathComponent("silent.mp4"))
         try ClipWriter.write(video: video, audio: audio, includeAudio: false, start: t0, end: end,
                              to: folder.appendingPathComponent("noaudio.mp4"))
+        try ClipWriter.write(video: video, audio: audio, microphone: mic, includeAudio: true, includeMicrophone: true,
+                             start: t0, end: end, to: folder.appendingPathComponent("mixed.mp4"))
+        try ClipWriter.write(video: video, audio: [], microphone: mic, includeAudio: false, includeMicrophone: true,
+                             start: t0, end: end, to: folder.appendingPathComponent("miconly.mp4"))
         let hevc = try makeVideo(start: t0, codec: .hevc)
         try ClipWriter.write(video: hevc, audio: audio, includeAudio: true, start: t0, end: end,
                              to: folder.appendingPathComponent("hevc.mp4"))
-        print("wrote 4 clips to \(folder.path)")
+        print("wrote 6 clips to \(folder.path)")
     }
 
     static func makeVideo(start: CMTime, codec: VideoCodec = .h264) throws -> [CMSampleBuffer] {
@@ -68,18 +80,21 @@ struct WriterTest {
         return encoded.sorted { $0.presentationTimeStamp < $1.presentationTimeStamp }
     }
 
-    /// A 440 Hz tone in ScreenCaptureKit's format: 48 kHz, float32, non-interleaved stereo.
-    static func makeTone(start: CMTime, firstFrame: Int, frames: Int) -> CMSampleBuffer {
+    /// A sine tone in ScreenCaptureKit's non-interleaved float PCM layout.
+    static func makeTone(
+        start: CMTime, firstFrame: Int, frames: Int,
+        sampleRate: Double, channels: Int, frequency: Double
+    ) -> CMSampleBuffer {
         var asbd = AudioStreamBasicDescription(
-            mSampleRate: 48_000, mFormatID: kAudioFormatLinearPCM,
+            mSampleRate: sampleRate, mFormatID: kAudioFormatLinearPCM,
             mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
-            mBytesPerPacket: 4, mFramesPerPacket: 1, mBytesPerFrame: 4, mChannelsPerFrame: 2,
+            mBytesPerPacket: 4, mFramesPerPacket: 1, mBytesPerFrame: 4, mChannelsPerFrame: UInt32(channels),
             mBitsPerChannel: 32, mReserved: 0
         )
         var format: CMAudioFormatDescription?
         CMAudioFormatDescriptionCreate(allocator: nil, asbd: &asbd, layoutSize: 0, layout: nil, magicCookieSize: 0,
                                        magicCookie: nil, extensions: nil, formatDescriptionOut: &format)
-        let pts = CMTimeAdd(start, CMTime(value: CMTimeValue(firstFrame), timescale: 48_000))
+        let pts = CMTimeAdd(start, CMTime(value: CMTimeValue(firstFrame), timescale: CMTimeScale(sampleRate)))
         var sample: CMSampleBuffer?
         CMAudioSampleBufferCreateWithPacketDescriptions(
             allocator: nil, dataBuffer: nil, dataReady: false, makeDataReadyCallback: nil, refcon: nil,
@@ -87,18 +102,21 @@ struct WriterTest {
             packetDescriptions: nil, sampleBufferOut: &sample
         )
 
-        let left = UnsafeMutablePointer<Float>.allocate(capacity: frames)
-        let right = UnsafeMutablePointer<Float>.allocate(capacity: frames)
-        defer { left.deallocate(); right.deallocate() }
-        for i in 0..<frames {
-            let value = Float(0.5 * sin(2 * Double.pi * 440 * Double(firstFrame + i) / 48_000))
-            left[i] = value
-            right[i] = value
+        var buffers: [UnsafeMutablePointer<Float>] = []
+        for _ in 0..<channels {
+            let ptr = UnsafeMutablePointer<Float>.allocate(capacity: frames)
+            for i in 0..<frames {
+                ptr[i] = Float(0.5 * sin(2 * Double.pi * frequency * Double(firstFrame + i) / sampleRate))
+            }
+            buffers.append(ptr)
         }
-        let list = AudioBufferList.allocate(maximumBuffers: 2)
+        defer { buffers.forEach { $0.deallocate() } }
+
+        let list = AudioBufferList.allocate(maximumBuffers: channels)
         defer { free(list.unsafeMutablePointer) }
-        list[0] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(frames * 4), mData: left)
-        list[1] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(frames * 4), mData: right)
+        for (c, ptr) in buffers.enumerated() {
+            list[c] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(frames * 4), mData: ptr)
+        }
         CMSampleBufferSetDataBufferFromAudioBufferList(sample!, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil,
                                                        flags: 0, bufferList: list.unsafePointer)
         return sample!

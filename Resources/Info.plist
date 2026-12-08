@@ -26,5 +26,7 @@
 	<true/>
 	<key>NSScreenCaptureUsageDescription</key>
 	<string>Clipback records your screen in the background so you can save the last few seconds as a clip.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Clipback can optionally record your microphone alongside your screen and Mac sound.</string>
 </dict>
 </plist>
