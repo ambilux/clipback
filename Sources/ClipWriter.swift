@@ -214,8 +214,12 @@ enum ClipWriter {
                 from: microphone, start: start, totalFrames: totalFrames, sampleRate: sampleRate, channels: channels
             )
             micStats = stats
+            // Raw macOS microphone input typically peaks around -18 to -26 dB, much quieter
+            // than system audio. Gently boost real speech toward -6 dB at save time (capped
+            // at +12 dB so quiet room noise is never amplified into loud hiss).
+            let micGain: Float = stats.peak > 0.015 ? min(4.0, max(1.0, 0.5 / stats.peak)) : 1.0
             for i in 0..<pcm.count {
-                pcm[i] = max(-1, min(1, pcm[i] + micPCM[i]))
+                pcm[i] = max(-1, min(1, pcm[i] + micPCM[i] * micGain))
             }
         } else {
             micStats = AudioStats()
