@@ -230,6 +230,10 @@ final class AppModel: ObservableObject {
     private let recorder = ReplayRecorder()
     private var hotKey: HotKey?
     private var restartTask: Task<Void, Never>?
+    private var wakeTask: Task<Void, Never>?
+    private var retryTask: Task<Void, Never>?
+    private var retryAttempt = 0
+    private static let retryDelays = [2, 5, 10, 15, 30]
     private var updateTask: Task<Void, Never>?
     private var launched = false
 
@@ -291,7 +295,22 @@ final class AppModel: ObservableObject {
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.restartUnlessPaused() }
+            Task { @MainActor in self?.scheduleWakeRestart() }
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.scheduleWakeRestart() }
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.scheduleWakeRestart() }
+        }
+        DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.scheduleWakeRestart() }
         }
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main
@@ -337,8 +356,15 @@ final class AppModel: ObservableObject {
         scheduleUpdateChecks()
     }
 
-    func restart() {
+    func restart(isRetry: Bool = false) {
         guard launched else { return }
+        retryTask?.cancel()
+        retryTask = nil
+        if !isRetry {
+            wakeTask?.cancel()
+            wakeTask = nil
+            retryAttempt = 0
+        }
         refreshDevices()
 
         let target: CaptureTarget
@@ -395,11 +421,17 @@ final class AppModel: ObservableObject {
             }
             do {
                 try await recorder.start(settings)
+                retryAttempt = 0
                 status = .recording
             } catch ClipError.appNotRunning {
                 status = .waitingForApp(selectedAppName)
             } catch {
-                status = CGPreflightScreenCaptureAccess() ? .failed(error.localizedDescription) : .needsPermission
+                if CGPreflightScreenCaptureAccess() {
+                    status = .failed(error.localizedDescription)
+                    scheduleRetry()
+                } else {
+                    status = .needsPermission
+                }
             }
         }
     }
@@ -425,6 +457,11 @@ final class AppModel: ObservableObject {
     }
 
     func pause() {
+        wakeTask?.cancel()
+        wakeTask = nil
+        retryTask?.cancel()
+        retryTask = nil
+        retryAttempt = 0
         let previous = restartTask
         restartTask = Task {
             await previous?.value
@@ -435,6 +472,36 @@ final class AppModel: ObservableObject {
 
     private func restartUnlessPaused() {
         if status != .paused { restart() }
+    }
+
+    /// Gives WindowServer and displays a moment to settle after sleep or unlock,
+    /// coalescing multiple wake notifications into a single restart.
+    private func scheduleWakeRestart() {
+        guard status != .paused else { return }
+        retryTask?.cancel()
+        retryTask = nil
+        wakeTask?.cancel()
+        wakeTask = Task {
+            try? await Task.sleep(for: .milliseconds(1500))
+            guard !Task.isCancelled, status != .paused else { return }
+            Log.write("woke from sleep/lock, restarting capture")
+            restart()
+        }
+    }
+
+    private func scheduleRetry() {
+        guard retryAttempt < Self.retryDelays.count else { return }
+        let delay = Self.retryDelays[retryAttempt]
+        retryAttempt += 1
+        retryTask?.cancel()
+        retryTask = Task {
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled else { return }
+            if case .failed = status {
+                Log.write("retrying capture (attempt \(retryAttempt))")
+                restart(isRetry: true)
+            }
+        }
     }
 
     private func appLaunched(_ bundleID: String?) {
@@ -610,10 +677,7 @@ final class AppModel: ObservableObject {
             return
         }
         status = .failed(error.localizedDescription)
-        Task {
-            try? await Task.sleep(for: .seconds(5))
-            if case .failed = status { restart() }
-        }
+        scheduleRetry()
     }
 
     // MARK: Clips
