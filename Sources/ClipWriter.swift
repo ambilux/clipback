@@ -214,12 +214,13 @@ enum ClipWriter {
                 from: microphone, start: start, totalFrames: totalFrames, sampleRate: sampleRate, channels: channels
             )
             micStats = stats
-            // Raw macOS microphone input typically peaks around -18 to -26 dB, much quieter
-            // than system audio. Gently boost real speech toward -6 dB at save time (capped
-            // at +12 dB so quiet room noise is never amplified into loud hiss).
-            let micGain: Float = stats.peak > 0.015 ? min(4.0, max(1.0, 0.5 / stats.peak)) : 1.0
+            // Compute gain from active speech loudness (90th-percentile 50 ms RMS) rather
+            // than the single highest sample, so one keyboard tap or bump can't drag the
+            // whole clip's voice volume down.
+            let micGain = Self.speechGain(for: micPCM, channels: channels, sampleRate: sampleRate)
             for i in 0..<pcm.count {
-                pcm[i] = max(-1, min(1, pcm[i] + micPCM[i] * micGain))
+                let boostedMic = Self.softLimit(micPCM[i] * micGain)
+                pcm[i] = max(-1, min(1, pcm[i] + boostedMic))
             }
         } else {
             micStats = AudioStats()
@@ -374,6 +375,42 @@ enum ClipWriter {
             stats.usedSeconds += Double(frameCount) / srcRate
         }
         return (pcm, stats)
+    }
+
+    /// Estimates a steady voice gain from 50 ms active-speech RMS windows (90th percentile),
+    /// ignoring silence and brief transients like keyboard taps. Capped at +14 dB.
+    private static func speechGain(for pcm: [Float], channels: Int, sampleRate: Double) -> Float {
+        let windowFrames = max(1, Int(sampleRate * 0.05))
+        let step = windowFrames * channels
+        guard step > 0, pcm.count >= step else { return 1.0 }
+        var activeRMS: [Float] = []
+        var offset = 0
+        while offset + step <= pcm.count {
+            var sumSq: Float = 0
+            // Measure channel 0 (mono mic is duplicated across channels).
+            var i = offset
+            let end = offset + step
+            while i < end {
+                let s = pcm[i]
+                sumSq += s * s
+                i += channels
+            }
+            let rms = sqrtf(sumSq / Float(windowFrames))
+            if rms > 0.005 { activeRMS.append(rms) }
+            offset += step
+        }
+        guard !activeRMS.isEmpty else { return 1.0 }
+        activeRMS.sort()
+        let p90 = activeRMS[min(activeRMS.count - 1, Int(Double(activeRMS.count - 1) * 0.9))]
+        return min(5.0, max(1.0, 0.12 / p90))
+    }
+
+    /// Linear up to 0.7, smoothly soft-limited above so boosted transients never clip harshly.
+    private static func softLimit(_ x: Float) -> Float {
+        let ax = abs(x)
+        if ax <= 0.7 { return x }
+        let limited = 0.7 + 0.28 * tanhf((ax - 0.7) / 0.3)
+        return x >= 0 ? limited : -limited
     }
 
     /// Appends all samples to one input as fast as the writer accepts them.
