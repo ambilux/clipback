@@ -59,8 +59,10 @@ On first launch macOS asks for **Screen & System Audio Recording** permission. A
 then let macOS quit and reopen Clipback. If you turn on microphone recording in Settings,
 macOS will also ask for **Microphone** permission.
 
-> The app is ad-hoc signed. macOS treats every rebuild as a new app, so you'll be asked for
-> the permission again after each build.
+> **Updating Clipback:** Because the app is ad-hoc signed, macOS treats every new version or
+> rebuild as a new app. After updating, remove the old **Clipback** entry (click **−**) under
+> **System Settings → Privacy & Security → Screen & System Audio Recording** (and **Input
+> Monitoring** if enabled), then reopen Clipback and grant the permission again.
 
 ## Use
 
