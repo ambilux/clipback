@@ -87,7 +87,7 @@ struct LibraryView: View {
                 PlayerView(player: player, url: clip.url, autoplay: autoplay)
                     .aspectRatio(16 / 9, contentMode: .fit)
                     .clipShape(RoundedRectangle(cornerRadius: 10))
-                    .overlay(alignment: .topTrailing) {
+                    .overlay(alignment: .topLeading) {
                         Button {
                             FullScreenPlayer.show(player: player, on: shareAnchor.view?.window?.screen)
                         } label: {
