@@ -373,6 +373,17 @@ struct SettingsView: View {
                                 .selectionDisabled(taken)
                         }
                     }
+                    HStack {
+                        Text("Fullscreen games")
+                        Spacer()
+                        if model.hasFullscreenShortcutAccess {
+                            Label("Ready", systemImage: "checkmark.circle.fill")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Button("Allow Input Monitoring…") { model.requestFullscreenShortcutAccess() }
+                        }
+                    }
                     Picker("Sound when saved", selection: $model.saveSound) {
                         Text("None").tag("")
                         Divider()

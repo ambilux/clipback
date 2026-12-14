@@ -136,6 +136,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var isSaving = false
     @Published private(set) var flashSaved = false
     @Published private(set) var microphonePermissionDenied = false
+    @Published private(set) var hasFullscreenShortcutAccess = HotKey.canListenEvents
     @Published private(set) var availableDisplays: [DisplayOption] = []
     @Published private(set) var runningApps: [AppOption] = []
     @Published private(set) var microphones: [MicrophoneOption] = []
@@ -450,10 +451,19 @@ final class AppModel: ObservableObject {
     }
 
     private func checkMicrophonePermissionAfterReturn() {
+        refreshFullscreenShortcutAccess()
         guard recordMicrophone, microphonePermissionDenied,
               AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
         microphonePermissionDenied = false
         restartUnlessPaused()
+    }
+
+    private func refreshFullscreenShortcutAccess() {
+        let granted = HotKey.canListenEvents
+        hasFullscreenShortcutAccess = granted
+        if granted && launched && hotKey?.hasFullscreenAccess != true {
+            registerShortcut()
+        }
     }
 
     func pause() {
@@ -830,6 +840,16 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func requestFullscreenShortcutAccess() {
+        let granted = CGRequestListenEventAccess()
+        hasFullscreenShortcutAccess = granted
+        if granted {
+            registerShortcut()
+        } else if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     // MARK: Updates
 
     private func scheduleUpdateChecks() {
@@ -903,6 +923,7 @@ final class AppModel: ObservableObject {
         hotKey = HotKey(keyCode: shortcut.keyCode, modifiers: shortcut.modifiers) { [weak self] in
             self?.saveClip()
         }
+        hasFullscreenShortcutAccess = hotKey?.hasFullscreenAccess ?? HotKey.canListenEvents
         if hotKey == nil {
             message = "Shortcut \(shortcut.label) is already used by another app. Pick another in Settings."
         } else if message?.hasPrefix("Shortcut") == true || message?.hasPrefix("All Clipback") == true {
